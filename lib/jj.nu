@@ -3,6 +3,7 @@
 # against it.
 
 use log.nu [warn]
+use tools.nu [JJ]
 
 const HEX = '[0-9a-f]{8,64}'
 
@@ -11,23 +12,33 @@ const HEX = '[0-9a-f]{8,64}'
 const TUG_TARGET = 'heads(::@ & ~description(exact:""))'
 
 export def root []: nothing -> string {
-  let r = (^jj --ignore-working-copy root | complete)
-  if $r.exit_code != 0 { error make { msg: "not inside a jj repository" } }
+  let r = (^$JJ --ignore-working-copy root | complete)
+  if $r.exit_code != 0 {
+    error make --unspanned {
+      msg: "Not inside a jj repository."
+      code: "jj-vet::repo::not_found"
+      help: "Run this from inside a jj or git repository."
+    }
+  }
   $r.stdout | str trim
 }
 
 export def snapshot []: nothing -> nothing {
-  ^jj util snapshot | complete | ignore
+  ^$JJ util snapshot | complete | ignore
 }
 
 export def revisions [revset: string]: nothing -> table {
   let r = (
-    ^jj --ignore-working-copy log --no-pager --no-graph --reversed -r $revset
+    ^$JJ --ignore-working-copy log --no-pager --no-graph --reversed -r $revset
         -T 'commit_id ++ "\t" ++ change_id.short(8) ++ "\t" ++ description.first_line() ++ "\n"'
     | complete
   )
   if $r.exit_code != 0 {
-    error make { msg: $"jj rejected the revset ($revset):\n($r.stderr | str trim)" }
+    error make --unspanned {
+      msg: $"jj rejected the revset ($revset)."
+      code: "jj-vet::jj::revset"
+      help: $"jj said: ($r.stderr | str trim)"
+    }
   }
   $r.stdout
   | lines
@@ -39,22 +50,34 @@ export def revisions [revset: string]: nothing -> table {
 }
 
 export def description [commit: string]: nothing -> string {
-  ^jj --ignore-working-copy log --no-pager --no-graph -r $commit -T 'description'
+  ^$JJ --ignore-working-copy log --no-pager --no-graph -r $commit -T 'description'
 }
 
+# Revision by revision: `jj diff -r` refuses a range that a merge from outside
+# leaves a gap in, and a merge's own diff leaves out the side it merged in.
 export def changed-files [revset: string, filesets: list<string> = []]: nothing -> list<string> {
+  let matching = ($filesets | each { |f| "(" + $f + ")" } | str join " | ")
+  let diff = (if ($filesets | is-empty) { "self.diff()" } else {
+    'self.diff("' + ($matching | str replace --all '\' '\\' | str replace --all '"' '\"') + '")'
+  })
   let r = (
-    ^jj --ignore-working-copy diff --no-pager -r $revset --name-only ...$filesets | complete
+    ^$JJ --ignore-working-copy log --no-pager --no-graph -r $revset
+        -T ($diff + '.files().map(|f| f.path().display() ++ "\n").join("")')
+    | complete
   )
   if $r.exit_code != 0 {
-    error make { msg: $"jj diff failed for ($revset):\n($r.stderr | str trim)" }
+    error make --unspanned {
+      msg: $"Could not list the files ($revset) changes."
+      code: "jj-vet::jj::failed"
+      help: $"jj said: ($r.stderr | str trim)"
+    }
   }
-  $r.stdout | lines | where { |l| ($l | str trim) != "" }
+  $r.stdout | lines | where { |l| ($l | str trim) != "" } | sort | uniq
 }
 
 # A deletion publishes no code, so it carries no target to check.
 export def push-targets [args: list<string>]: nothing -> record {
-  let r = (^jj git push --dry-run ...$args | complete)
+  let r = (^$JJ git push --dry-run ...$args | complete)
   let text = ($r.stdout + "\n" + $r.stderr)
   let rows = (
     $text
@@ -84,21 +107,25 @@ export def push-targets [args: list<string>]: nothing -> record {
 export def resolve [prefix: string]: nothing -> string {
   if ($prefix | is-empty) { return "" }
   let r = (
-    ^jj --ignore-working-copy log --no-pager --no-graph -r $prefix -T 'commit_id' | complete
+    ^$JJ --ignore-working-copy log --no-pager --no-graph -r $prefix -T 'commit_id' | complete
   )
   if $r.exit_code != 0 { "" } else { $r.stdout | str trim }
 }
 
 export def repo-config-path []: nothing -> string {
-  let r = (^jj --ignore-working-copy config path --repo | complete)
+  let r = (^$JJ --ignore-working-copy config path --repo | complete)
   if $r.exit_code != 0 {
-    error make { msg: $"could not locate the repo config:\n($r.stderr | str trim)" }
+    error make --unspanned {
+      msg: "Could not find this repository's jj configuration file."
+      code: "jj-vet::jj::failed"
+      help: $"jj said: ($r.stderr | str trim)"
+    }
   }
   $r.stdout | str trim
 }
 
 export def fix [revset: string]: nothing -> bool {
-  let r = (^jj fix -s $revset | complete)
+  let r = (^$JJ fix -s $revset | complete)
   print ($r.stdout + $r.stderr | str trim)
   $r.exit_code == 0
 }
@@ -117,18 +144,18 @@ export def tug []: nothing -> nothing {
   }
   if ($targets | is-empty) { return }
 
-  (^jj bookmark move --from 'heads(::@- & bookmarks())' --to ($targets | first | get commit)
+  (^$JJ bookmark move --from 'heads(::@- & bookmarks())' --to ($targets | first | get commit)
    | complete | ignore)
 }
 
 export def bookmark-commit [name: string]: nothing -> string {
   let revset = ('bookmarks(exact:"' + $name + '")')
   let r = (
-    ^jj --ignore-working-copy log --no-pager --no-graph -r $revset -T 'commit_id' | complete
+    ^$JJ --ignore-working-copy log --no-pager --no-graph -r $revset -T 'commit_id' | complete
   )
   if $r.exit_code != 0 { "" } else { $r.stdout | str trim }
 }
 
 export def version []: nothing -> string {
-  ^jj --version | str trim
+  ^$JJ --version | str trim
 }

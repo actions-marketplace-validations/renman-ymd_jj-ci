@@ -1,39 +1,43 @@
-const LAYOUT = "v1"
+# A pass is remembered per check, under that check's identity (policy.nu), so
+# that changing one check, or a comment, forgets nothing about the others.
 
-export def dir [root: string, config_hash: string]: nothing -> string {
-  $root | path join ".jj" "jj-ci" $LAYOUT $config_hash
+const LAYOUT = "v2"
+
+export def dir [jj_root: string]: nothing -> string {
+  $jj_root | path join ".jj" "jj-vet" "cache" $LAYOUT
 }
 
-export def hit [cache_dir: string, commit: string, check: string]: nothing -> bool {
-  ($cache_dir | path join $commit (safe $check)) | path exists
+export def hit [cache_dir: string, check: record, commit: string]: nothing -> bool {
+  (entry $cache_dir $check $commit) | path exists
 }
 
-export def store [cache_dir: string, commit: string, check: string]: nothing -> nothing {
-  let d = ($cache_dir | path join $commit)
-  mkdir $d
-  "" | save --force --raw ($d | path join (safe $check))
+export def store [cache_dir: string, check: record, commit: string]: nothing -> nothing {
+  let f = (entry $cache_dir $check $commit)
+  mkdir ($f | path dirname)
+  "" | save --force --raw $f
 }
 
-export def forget [cache_dir: string, commit: string, check: string]: nothing -> nothing {
-  let f = ($cache_dir | path join $commit (safe $check))
-  if ($f | path exists) { rm -f $f }
+# Drops every identity a check no longer has, and every check the policy no
+# longer declares.
+export def prune [cache_dir: string, checks: list<record>]: nothing -> nothing {
+  if not ($cache_dir | path exists) { return }
+  let current = ($checks | reduce --fold {} { |c, acc| $acc | upsert (safe $c.name) $c.identity })
+  for d in (ls $cache_dir | where type == dir) {
+    let keep = ($current | get -o ($d.name | path basename))
+    if $keep == null {
+      rm -rf $d.name
+    } else {
+      ls $d.name
+      | where type == dir
+      | where { |e| ($e.name | path basename) != $keep }
+      | each { |e| rm -rf $e.name }
+      | ignore
+    }
+  }
 }
 
-export def prune [root: string, config_hash: string]: nothing -> nothing {
-  let base = ($root | path join ".jj" "jj-ci" $LAYOUT)
-  if not ($base | path exists) { return }
-  ls $base
-  | where type == dir
-  | where { |e| ($e.name | path basename) != $config_hash }
-  | each { |e| rm -rf $e.name }
-  | ignore
-}
-
-# Keyed by working copy, not by commit: jj run reuses its copies.
-export def bootstrap-marker [root: string, slot: string]: nothing -> string {
-  let d = ($root | path join ".jj" "jj-ci" $LAYOUT "bootstrap")
-  mkdir $d
-  $d | path join ($slot | hash sha256 | str substring 0..15)
+def entry [cache_dir: string, check: record, commit: string]: nothing -> string {
+  $cache_dir | path join (safe $check.name) $check.identity $commit
 }
 
 def safe [name: string]: nothing -> string {

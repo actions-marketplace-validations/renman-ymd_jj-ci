@@ -1,0 +1,81 @@
+# A repository of shared GitHub automation: composite actions written in bash
+# under actions/, starter workflows under workflow-templates/, and repository
+# rulesets as JSON under rulesets/.
+#
+# The workflow downloaded actionlint, shellcheck and shfmt by URL, checked
+# each against a pinned SHA-256, then ran a dozen bash steps. Some linted;
+# most validated YAML and JSON files with yq and jq, field by field.
+#
+# The pinned downloads become a devShell: flake.lock pins the three tools, as
+# the hashes did, and a laptop with Nix gets the same versions. The validation
+# steps become Nushell, which reads YAML and JSON itself, so they need neither
+# yq nor jq and run on a Windows laptop too.
+
+[jj-vet]
+version = 1
+toolchain = ".#ci"
+
+[filesets]
+WORKFLOWS = 'root-glob:".github/workflows/*.yml" | root-glob:"workflow-templates/*.yml"'
+SHELL = 'root-glob:"actions/*/*.sh"'
+ACTIONS = 'root-glob:"actions/**"'
+METADATA = 'root-glob:"actions/*/action.yml" | root-glob:"workflow-templates/**" | root-glob:"rulesets/*.json"'
+
+[format.shfmt]
+command = ["shfmt", "--filename", "$path"]
+patterns = ["SHELL"]
+
+# actionlint runs shellcheck over every `run:` block it finds.
+[checks.workflows]
+command = ["actionlint", "-shellcheck", "shellcheck"]
+paths = ["WORKFLOWS"]
+requires = ["actionlint", "shellcheck"]
+stages = ["push", "ci"]
+
+[checks.shellcheck]
+command = ["shellcheck", "--shell", "bash"]
+paths = ["SHELL"]
+requires = ["shellcheck"]
+stages = ["push", "ci"]
+
+[checks.shfmt]
+command = ["shfmt", "--diff"]
+paths = ["SHELL"]
+requires = ["shfmt"]
+stages = ["push", "ci"]
+
+# Each action ships its tests beside it as <name>.test.sh. All of them run,
+# and the check fails if any did.
+[checks.action-tests]
+command = '''
+let failed = (glob actions/*/*.test.sh | where { |t| (do { ^bash $t } | complete).exit_code != 0 })
+if ($failed | is-not-empty) {
+  error make --unspanned { msg: $"failing: ($failed | str join ', ')" }
+}
+'''
+paths = ["ACTIONS"]
+requires = ["bash"]
+stages = ["push", "ci"]
+
+# Every action.yml names itself, describes itself and every input, and says
+# how it runs. Checks of the same kind for the rulesets and starter workflows
+# would be longer; those belong in a .nu script, run as
+# `command = ["scripts/check-metadata.nu"]`, rather than inline.
+[checks.action-metadata]
+command = '''
+let problems = (glob actions/*/action.yml | each { |f|
+  let a = (open $f)
+  let missing = (["name" "description"] | where { |k| ($a | get -o $k | default "") == "" })
+  let runs = (if ($a | get -o runs.using | default "") == "" { ["runs.using"] } else { [] })
+  let inputs = ($a | get -o inputs | default {} | transpose name spec
+    | where { |i| ($i.spec | get -o description | default "") == "" }
+    | each { |i| $"inputs.($i.name).description" })
+  $missing | append $runs | append $inputs | each { |k| $"($f): missing ($k)" }
+} | flatten)
+if ($problems | is-not-empty) {
+  $problems | each { |p| print $p } | ignore
+  error make --unspanned { msg: $"($problems | length) problems in action metadata" }
+}
+'''
+paths = ["METADATA"]
+stages = ["push", "ci"]

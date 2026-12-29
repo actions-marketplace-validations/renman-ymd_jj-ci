@@ -1,5 +1,6 @@
 use jj.nu
 use cache.nu
+use toolchain.nu
 
 export def build [
   cfg: record
@@ -10,6 +11,7 @@ export def build [
   cache_dir: string
   only: list<string>
   no_cache: bool
+  tc: record # the toolchain the checks run with
 ]: nothing -> record {
   let selected = (
     $cfg.checks
@@ -18,7 +20,7 @@ export def build [
     | where { |c| ($only | is-empty) or ($c.name in $only) }
   )
 
-  let env_status = ($selected | each { |c| environment-status $c })
+  let env_status = ($selected | each { |c| toolchain status $c $tc })
   let runnable = ($env_status | where status == "ok" | get check)
 
   mut seen = {}
@@ -59,7 +61,7 @@ export def build [
       }
 
       let cached = (
-        (not $no_cache) and $c.cache and (cache hit $cache_dir $r.commit $c.name)
+        (not $no_cache) and $c.cache and (cache hit $cache_dir $c $r.commit)
       )
       $entries = ($entries | append {
         commit: $r.commit, change: $r.change, check: $c.name,
@@ -73,22 +75,4 @@ export def build [
     skipped: ($env_status | where status != "ok")
     entries: $entries
   }
-}
-
-# Properties of the machine, not of a revision, so evaluated once.
-export def environment-status [c: record]: nothing -> record {
-  let missing = ($c.requires | where { |bin| which $bin | is-empty })
-  if ($missing | is-not-empty) {
-    return {
-      check: $c.name, status: "missing",
-      reason: $"not on PATH: ($missing | str join ', ')"
-    }
-  }
-  if ($c.skip-if | is-not-empty) {
-    let r = (^($c.skip-if | first) ...($c.skip-if | skip 1) | complete)
-    if $r.exit_code == 0 {
-      return { check: $c.name, status: "skip", reason: $c.skip-reason }
-    }
-  }
-  { check: $c.name, status: "ok", reason: "" }
 }

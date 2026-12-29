@@ -1,5 +1,5 @@
-name: 'jj-ci plan'
-description: 'Read a .jj-ci.toml and emit its checks as a job matrix, so one GitHub job runs one check.'
+name: 'jj-vet plan'
+description: 'Read a jj-vet.toml and emit its checks as a job matrix, so one GitHub job runs one check.'
 author: 'renman-ymd'
 
 branding:

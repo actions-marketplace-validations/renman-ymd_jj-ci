@@ -7,27 +7,47 @@ const LIB = path self "../lib"
 use $"($LIB)/log.nu" *
 use $"($LIB)/git.nu"
 use $"($LIB)/vcs.nu"
+use $"($LIB)/legacy.nu"
+use $"($LIB)/tools.nu" [JJ]
 
 const HOOKS = ["pre-push" "commit-msg"]
-const MARKER = "# jj-ci — written by `jj-ci install`."
+const MARKER = "# jj-vet — written by `jj-vet install`."
 
 export def invoke [
-  bin: string # absolute path to bin/jj-ci
-  self_cmd: list<string> # how to re-invoke jj-ci, interpreter included
+  self_cmd: list<string> # how to re-invoke jj-vet: nu, its flags, mod.nu
   format: string # toml | nix | both
   on_path: bool # emit the bare name instead of an absolute path
   write: bool
+  repo: bool # write into this repository's jj config rather than the user's
+  quiet: bool # say nothing on success
   backend: string
 ]: nothing -> int {
+  if $format not-in ["toml" "nix" "both"] {
+    error make --unspanned {
+      msg: $"Unknown format ($format | to nuon)."
+      code: "jj-vet::args::invalid"
+      help: "Use toml, nix or both."
+    }
+  }
+
   # Outside a repository there is nothing to detect and nothing to install
   # into, but the aliases are still worth printing.
   let which = (try { vcs backend $backend } catch { "jj" })
-  if $which == "git" { return (hooks $self_cmd) }
+  if $which == "git" { return (hooks $self_cmd $on_path $quiet) }
 
-  let cmd = (if $on_path { "jj-ci" } else { $bin })
+  # The nu and the mod.nu by absolute path, not a `jj-vet` on PATH: that needs
+  # a shebang and a symlink or an executable bit, which Windows has none of.
+  let cmd = (if $on_path { ["jj-vet"] } else { $self_cmd })
 
+  if $repo and not $write {
+    error make --unspanned {
+      msg: "--repo says where --write sets the aliases, and nothing is being written."
+      code: "jj-vet::args::invalid"
+      help: "Run `jj-vet install --write --repo`."
+    }
+  }
   if $write {
-    return (write-user-config $cmd)
+    return (write-config $cmd (if $repo { "repo" } else { "user" }) $quiet)
   }
 
   if $format in ["toml" "both"] { print (toml-block $cmd) }
@@ -36,8 +56,26 @@ export def invoke [
   0
 }
 
-def hooks [self_cmd: list<string>]: nothing -> int {
-  let repo = (vcs detect "git")
+def hooks [self_cmd: list<string>, on_path: bool, quiet: bool]: nothing -> int {
+  if $on_path and (hook-style) == "nu" {
+    error make --unspanned {
+      msg: "A hook written for Nushell cannot run jj-vet from PATH."
+      code: "jj-vet::args::invalid"
+      help: "On Windows nothing named jj-vet runs from PATH, so these hooks name nu and mod.nu by path. Run this again without --on-path."
+    }
+  }
+
+  # Git for Windows looks a hook's interpreter up by name on its own PATH, so
+  # being able to run jj-vet here proves nothing about that.
+  if (hook-style) == "nu" and (which nu | is-empty) {
+    error make --unspanned {
+      msg: "nu is not on PATH, where git would look for it to run these hooks."
+      code: "jj-vet::hook::no_nu"
+      help: "Put the directory holding nu.exe on PATH, then run this again."
+    }
+  }
+
+  let repo = (vcs locate "git")
   let dir = (git hooks-dir $repo.root $repo.git_dir)
   mkdir $dir
 
@@ -47,24 +85,38 @@ def hooks [self_cmd: list<string>]: nothing -> int {
     | where { |h| ($h.path | path exists) and not (ours $h.path) }
   )
   if ($blocked | is-not-empty) {
-    err ($"($dir) already has a ($blocked | get name | str join ' and ') hook that jj-ci did not write."
+    let names = ($blocked | get name | str join ' and ')
+    if $quiet {
+      err $"($dir) already has a ($names) hook that jj-vet did not write; `jj-vet install` prints what to add to it."
+      return 1
+    }
+    err ($"($dir) already has a ($names) hook that jj-vet did not write."
       + "\nAdd these lines to it yourself, or move it aside and run this again:")
-    for h in $blocked { print ""; print (body $h.name $self_cmd) }
+    for h in $blocked { print ""; print (body $h.name $self_cmd $on_path) }
     return 1
   }
 
   let existed = ($HOOKS | all { |name| ($dir | path join $name) | path exists })
+  let changed = (
+    $HOOKS
+    | each { |name| { dest: ($dir | path join $name), body: (body $name $self_cmd $on_path) } }
+    | where { |h| not ($h.dest | path exists) or (open --raw $h.dest) != $h.body }
+  )
 
-  for name in $HOOKS {
-    let dest = ($dir | path join $name)
-    (body $name $self_cmd) | save --force --raw $dest
-    chmod +x $dest
+  for h in $changed {
+    $h.body | save --force --raw $h.dest
+    if $nu.os-info.name != "windows" { ^chmod +x $h.dest }
   }
 
+  if $quiet { return 0 }
+  if ($changed | is-empty) {
+    print $"(ansi green)✓(ansi reset) ($HOOKS | str join ' and ') in ($dir) are up to date"
+    return 0
+  }
   let verb = (if $existed { "refreshed" } else { "wrote" })
   print $"(ansi green)✓(ansi reset) ($verb) ($HOOKS | str join ' and ') in ($dir)"
   if $existed {
-    info $"they now run ($self_cmd | first)"
+    info $"they now run (if $on_path { 'jj-vet from PATH' } else { $self_cmd | first })"
   } else {
     info "`git push` now runs the push stage over what it would publish"
     info "the commit-msg hook runs every description check against the message"
@@ -77,32 +129,108 @@ def hooks [self_cmd: list<string>]: nothing -> int {
 # has none of the user's PATH.
 #
 # That path is not forever: under Nix it moves on every update of nushell, and
-# jj-ci itself moves whenever it is reinstalled elsewhere. So the hook falls
-# back to PATH, which covers a terminal, and says what to do when neither
-# works rather than leaving the user a bare "No such file or directory".
-def body [name: string, self_cmd: list<string>]: nothing -> string {
+# jj-vet itself moves whenever it is reinstalled elsewhere or garbage-collected.
+# So the hook falls back to PATH, which covers a terminal, and says what to do
+# when neither works rather than leaving the user a bare "No such file or
+# directory". With --on-path it names nothing, and runs jj-vet from PATH alone.
+def body [name: string, self_cmd: list<string>, on_path: bool]: nothing -> string {
+  if (hook-style) == "nu" { nu-body $name $self_cmd } else { sh-body $name $self_cmd $on_path }
+}
+
+# sh everywhere but Windows, where a hook in sh would depend on the sh Git for
+# Windows bundles. JJ_VET_HOOK_STYLE lets the suite write either kind anywhere.
+def hook-style []: nothing -> string {
+  let forced = ($env | get -o JJ_VET_HOOK_STYLE | default "")
+  if $forced in ["sh" "nu"] { return $forced }
+  if $nu.os-info.name == "windows" { "nu" } else { "sh" }
+}
+
+# Git for Windows keeps only the last word of the #! line, `nu`, and starts the
+# nu.exe it finds on PATH with this file and the hook's arguments: no sh, and
+# no executable bit. That nu then starts the one jj-vet was installed with,
+# which the child inherits git's stdin from.
+def nu-body [name: string, self_cmd: list<string>]: nothing -> string {
   let interpreter = ($self_cmd | first)
   let entry = ($self_cmd | last)
-  let middle = ($self_cmd | skip 1 | drop 1 | each { |a| sh-quote $a } | str join " ")
+  let call = (
+    ["^$interpreter"] ++ (flags $name $self_cmd) ++ ["$entry" "hook" $name]
+    ++ (if $name == "commit-msg" { ["($args | first)"] } else { [] })
+    | str join " "
+  )
+  ([
+    "#!/usr/bin/nu"
+    $"($MARKER) Delete this file to remove the gate."
+    "# Re-run `jj-vet install` after anything that moves these two paths."
+    "def main [...args: string] {"
+    $"  let interpreter = r#'($interpreter)'#"
+    $"  let entry = r#'($entry)'#"
+    "  let interpreter = (if ($interpreter | path exists) { $interpreter } else { $nu.current-exe })"
+    "  if not ($entry | path exists) {"
+    $"    print -e \"jj-vet: cannot run the ($name) gate — jj-vet has moved.\""
+    "    print -e \"jj-vet: run `jj-vet install` in this repository to point the hook at it again.\""
+    "    exit 1"
+    "  }"
+    # jj-vet has already printed why it failed; Nushell's own error about an
+    # external command's exit code would only repeat it.
+    $"  try { ($call) } catch { exit 1 }"
+    "}"
+  ] | str join "\n") + "\n"
+}
+
+def sh-body [name: string, self_cmd: list<string>, on_path: bool]: nothing -> string {
   let tail = (if $name == "commit-msg" { ' "$1"' } else { "" })
+  # A jj-vet on PATH starts nu without --stdin, so the hook reads git's refs
+  # itself and hands them over.
+  let from_path = (if $name == "pre-push" {
+    ['refs=$(cat)' 'exec jj-vet hook pre-push --refs "$refs"']
+  } else {
+    [$"exec jj-vet hook ($name)($tail)"]
+  })
+
+  if $on_path {
+    return (([
+      "#!/bin/sh"
+      $"($MARKER) Delete this file to remove the gate."
+      "# Runs the jj-vet on the PATH git runs hooks with."
+      'if ! command -v jj-vet >/dev/null 2>&1; then'
+      $'  echo "jj-vet: cannot run the ($name) gate — jj-vet is not on PATH." >&2'
+      '  echo "jj-vet: put it there, or run \`jj-vet install\` without --on-path to name it by path." >&2'
+      '  exit 1'
+      'fi'
+      ...$from_path
+    ] | str join "\n") + "\n")
+  }
+
+  let interpreter = ($self_cmd | first)
+  let entry = ($self_cmd | last)
+  let middle = (flags $name $self_cmd | each { |a| sh-quote $a } | str join " ")
   ([
     "#!/bin/sh"
     $"($MARKER) Delete this file to remove the gate."
-    "# Re-run `jj-ci install` after anything that moves these two paths."
+    "# Re-run `jj-vet install` after anything that moves these two paths."
     $"nu=(sh-quote $interpreter)"
     $"entry=(sh-quote $entry)"
     ""
     'if [ ! -x "$nu" ]; then'
     '  nu=$(command -v nu 2>/dev/null) || nu=""'
     'fi'
-    'if [ -z "$nu" ] || [ ! -f "$entry" ]; then'
-    $'  echo "jj-ci: cannot run the ($name) gate — nushell or jj-ci has moved." >&2'
-    '  echo "jj-ci: run \`jj-ci install\` in this repository to point the hook at them again." >&2'
-    '  exit 1'
+    'if [ -n "$nu" ] && [ -f "$entry" ]; then'
+    $"  exec \"$nu\" ($middle) \"$entry\" hook ($name)($tail)"
+    'fi'
+    'if command -v jj-vet >/dev/null 2>&1; then'
+    ...($from_path | each { |l| "  " + $l })
     'fi'
     ""
-    $"exec \"$nu\" ($middle) \"$entry\" hook ($name)($tail)"
+    $'echo "jj-vet: cannot run the ($name) gate — nushell or jj-vet has moved." >&2'
+    'echo "jj-vet: run \`jj-vet install\` in this repository to point the hook at them again." >&2'
+    'exit 1'
   ] | str join "\n") + "\n"
+}
+
+# nu's own flags. pre-push is handed its refs on stdin, which a script sees only
+# under --stdin; commit-msg is not, and under --stdin would wait on a terminal.
+def flags [name: string, self_cmd: list<string>]: nothing -> list<string> {
+  ($self_cmd | skip 1 | drop 1) ++ (if $name == "pre-push" { ["--stdin"] } else { [] })
 }
 
 # Single quotes, so that a path holding a $ or a backtick reaches sh intact.
@@ -110,63 +238,120 @@ def sh-quote [value: string]: nothing -> string {
   "'" + ($value | str replace --all "'" "'\\''") + "'"
 }
 
-# Only a hook carrying the line this writes: a husky hook that happens to
-# mention jj-ci is still someone else's.
+# Only a hook carrying the line this writes, or the one jj-ci wrote under its
+# former name: a husky hook that happens to mention jj-vet is still someone
+# else's.
 def ours [path: string]: nothing -> bool {
-  (open --raw $path) | str contains $MARKER
+  let body = (open --raw $path)
+  ($body | str contains $MARKER) or ($body | str contains $legacy.HOOK_MARKER)
 }
 
-def toml-block [cmd: string]: nothing -> string {
-  r#'
-# ~/.config/jj/config.toml
-[aliases]
-ci = ["util", "exec", "--", "@CMD@", "ci"]
-push = ["util", "exec", "--", "@CMD@", "push"]'#
-  | str trim --left
-  | str replace --all "@CMD@" $cmd
+def alias-argv [cmd: list<string>, sub: string]: nothing -> list<string> {
+  ["util" "exec" "--"] ++ $cmd ++ [$sub]
 }
 
-def nix-block [cmd: string]: nothing -> string {
+# A JSON array of strings is a TOML array as well, and its escaping keeps a
+# Windows path's backslashes intact.
+def toml-block [cmd: list<string>]: nothing -> string {
+  [
+    "# ~/.config/jj/config.toml"
+    "[aliases]"
+    $"vet = (alias-argv $cmd 'vet' | to json --raw)"
+    $"push = (alias-argv $cmd 'push' | to json --raw)"
+  ] | str join "\n"
+}
+
+def nix-block [cmd: list<string>]: nothing -> string {
   r#'
 # home-manager
 programs.jujutsu.settings.aliases = {
-  ci = [ "util" "exec" "--" "@CMD@" "ci" ];
-  push = [ "util" "exec" "--" "@CMD@" "push" ];
+  vet = @VET@;
+  push = @PUSH@;
 };
 
 # Nushell completions for those two aliases. jj generates its own the same way,
 # and it cannot know about aliases, so this is a second file beside it.
-home.activation.jjCiNushellCompletions = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+home.activation.jjVetNushellCompletions = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
   mkdir -p "$HOME/.config/nushell/completions"
-  @CMD@ completions nushell > "$HOME/.config/nushell/completions/jj-ci.nu"
+  @CMD@ completions nushell > "$HOME/.config/nushell/completions/jj-vet.nu"
 '';
 
 # …and, beside the line that sources jj.nu:
-#   source ~/.config/nushell/completions/jj-ci.nu'#
+#   source ~/.config/nushell/completions/jj-vet.nu'#
   | str trim --left
-  | str replace --all "@CMD@" $cmd
+  | str replace --all "@VET@" (nix-list (alias-argv $cmd "vet"))
+  | str replace --all "@PUSH@" (nix-list (alias-argv $cmd "push"))
+  | str replace --all "@CMD@" ($cmd | each { |a| sh-quote $a } | str join " ")
 }
 
-def write-user-config [cmd: string]: nothing -> int {
-  let target = (^jj config path --user | str trim)
-  if ($target | path type) == "symlink" {
-    err $"($target) is a symlink — it is generated by a dotfile manager, and writing here would be lost."
-    info "run `jj-ci install --format nix` and put the result in your configuration instead"
-    return 1
-  }
-  for sub in ["ci" "push"] {
-    let definition = (
-      r#'["util", "exec", "--", "@CMD@", "@SUB@"]'#
-      | str replace --all "@CMD@" $cmd
-      | str replace --all "@SUB@" $sub
-    )
-    let r = (^jj config set --user $"aliases.($sub)" $definition | complete)
-    if $r.exit_code != 0 {
-      err ($r.stderr | str trim)
-      return 1
+def nix-list [values: list<string>]: nothing -> string {
+  let items = ($values | each { |v|
+    '"' + ($v | str replace --all '\' '\\' | str replace --all '"' '\"' | str replace --all '${' '\${') + '"'
+  })
+  $"[ ($items | str join ' ') ]"
+}
+
+# jj loads a repository's own aliases only when it finds that repository from
+# the directory it runs in, not through -R.
+def write-config [cmd: list<string>, scope: string, quiet: bool]: nothing -> int {
+  let found = (^$JJ config path $"--($scope)" | complete)
+  if $found.exit_code != 0 {
+    error make --unspanned {
+      msg: $"jj found no ($scope) configuration to write the aliases into."
+      code: (if $scope == "repo" { "jj-vet::repo::not_found" } else { "jj-vet::jj::failed" })
+      help: (if $scope == "repo" {
+        "--repo writes into the jj repository you are in. Run this from inside one."
+      } else {
+        $"jj said: ($found.stderr | str trim)"
+      })
     }
   }
-  print $"(ansi green)✓(ansi reset) aliases ci and push written to ($target)"
-  info "jj push now gates every repository that has a .jj-ci.toml"
+  let target = ($found.stdout | str trim)
+
+  # Checked before the symlink: a dotfile manager that already sets these
+  # aliases leaves nothing to write.
+  let changed = (
+    ["vet" "push"] | where { |sub| (alias-in $scope $sub) != (alias-argv $cmd $sub) }
+  )
+  if ($changed | is-empty) {
+    if not $quiet { print $"(ansi green)✓(ansi reset) aliases vet and push already set in ($target)" }
+    return 0
+  }
+
+  if $scope == "user" and ($target | path type) == "symlink" {
+    error make --unspanned {
+      msg: $"($target) is a symlink, so a dotfile manager most likely writes it, and would undo this."
+      code: "jj-vet::io::conflict"
+      help: ("Run `jj-vet install --format nix`, or --format toml, and put the result in that configuration "
+        + "instead, or set the aliases for one repository with --write --repo.")
+    }
+  }
+  for sub in $changed {
+    let definition = (alias-argv $cmd $sub | to json --raw)
+    let r = (^$JJ config set $"--($scope)" $"aliases.($sub)" $definition | complete)
+    if $r.exit_code != 0 {
+      error make --unspanned {
+        msg: $"Could not set the ($sub) alias in ($target)."
+        code: "jj-vet::jj::failed"
+        help: $"jj said: ($r.stderr | str trim)"
+      }
+    }
+  }
+  if $quiet { return 0 }
+  let what = (if ($changed | length) == 1 { "alias" } else { "aliases" })
+  print $"(ansi green)✓(ansi reset) ($what) ($changed | str join ' and ') written to ($target)"
+  info (if $scope == "user" {
+    "jj push now gates every repository that has a jj-vet.toml"
+  } else {
+    "jj push now gates this repository"
+  })
   0
+}
+
+# The alias as one scope of jj's configuration holds it, or null.
+def alias-in [scope: string, sub: string]: nothing -> any {
+  let r = (^$JJ config list $"--($scope)" $"aliases.($sub)" | complete)
+  let value = ($r.stdout | str trim | str replace --regex '^[^=]*=\s*' '')
+  if $r.exit_code != 0 or ($value | is-empty) { return null }
+  try { $"v = ($value)" | from toml | get v } catch { null }
 }

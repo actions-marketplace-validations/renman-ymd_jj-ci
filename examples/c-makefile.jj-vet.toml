@@ -1,0 +1,76 @@
+# A C project built with make, with a style checker that runs from a container
+# image and a list of the libc functions the program may call.
+#
+# The CI ran four jobs in a chain: the style checker, then `make` plus a test
+# that the expected binaries exist, then a scan of the functions the program
+# calls, then the unit tests. Each job waited on the one before it.
+#
+# Here they are four checks. Every check of a revision runs, so one CI run
+# reports the style violations and the failing tests together, instead of
+# stopping at the first job that went red. The tests run in CI only; the push
+# gate runs the other three.
+
+[jj-vet]
+version = 1
+
+[filesets]
+C = 'root-glob:"**/*.{c,h}"'
+BUILD = 'root-file:"Makefile" | root-glob:"**/*.mk"'
+
+# The style checker ships as a container image. It writes one line per
+# violation to a report file and always exits 0, so the check reads the report.
+#
+# A laptop without a running Docker daemon skips this check and says why. CI
+# runs the stage with --strict, where that skip is a failure.
+[checks.style]
+command = '''
+let reports = (mktemp --directory)
+^docker run --rm --volume $"($env.PWD):/src:ro" --volume $"($reports):/reports" registry.example.org/c-style:latest /src /reports
+let found = (open --raw ($reports | path join "report.log") | lines | where { |l| $l != "" })
+if ($found | is-not-empty) {
+  $found | each { |l| print $l } | ignore
+  error make --unspanned { msg: $"($found | length) style violations" }
+}
+'''
+paths = ["C"]
+requires = ["docker"]
+skip-if = "if (do { ^docker info } | complete).exit_code == 0 { exit 1 }"
+skip-reason = "no Docker daemon"
+stages = ["push", "ci"]
+
+# The binaries the project ships must exist and be executable after `make`.
+[checks.build]
+command = '''
+^make
+let missing = (["my_program"] | where { |f| not ($f | path exists) or (ls -l $f | get 0.mode | str substring 2..2) != "x" })
+if ($missing | is-not-empty) {
+  error make --unspanned { msg: $"not built, or not executable: ($missing | str join ', ')" }
+}
+'''
+paths = ["C", "BUILD"]
+requires = ["make", "cc"]
+stages = ["push", "ci"]
+
+# Only the libc functions in allowed-functions.txt may be called. The check
+# builds first, since it reads the binary's undefined symbols; when the copy
+# still holds the previous check's build, `make` has nothing to do.
+[checks.allowed-functions]
+command = '''
+^make
+let allowed = (open --raw allowed-functions.txt | lines | where { |l| $l != "" })
+let used = (^nm --undefined-only my_program | lines | each { |l| $l | split row ' ' | last | str replace --regex '@.*' '' })
+let outside = ($used | where { |f| $f not-in $allowed })
+if ($outside | is-not-empty) {
+  error make --unspanned { msg: $"calls functions outside the allowed list: ($outside | str join ', ')" }
+}
+'''
+paths = ["C", "BUILD"]
+requires = ["make", "cc", "nm"]
+stages = ["push", "ci"]
+
+[checks.tests]
+command = ["make", "check"]
+paths = ["C", "BUILD"]
+pass-files = false
+requires = ["make", "cc"]
+stages = ["ci"]

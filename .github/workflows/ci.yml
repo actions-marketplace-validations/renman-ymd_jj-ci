@@ -14,36 +14,111 @@ permissions:
   contents: read
 
 jobs:
-  # The "ci" stage, over the checked-out state. actions/checkout fetches one
-  # commit unless told otherwise, and that is the right amount here: these
-  # checks judge a tree, not a history.
+  # The "ci" stage, over the checked-out state, on every platform jj-vet
+  # promises (ADR 0001): Linux, macOS and Windows, each on x64 and arm64.
+  # actions/checkout fetches one commit unless told otherwise, and that is the
+  # right amount here: these checks judge a tree, not a history.
   #
-  # jj-ci's own checks are sub-second, so fanning them out over five runners
-  # would cost far more than it saves. One job, the action's default path.
+  # shellcheck lints the action's bash scripts, and `site` builds the
+  # documentation: the same files on every platform. Both come from the
+  # policy's devShell, so the runners Nix cannot be installed on, Windows and
+  # Intel macOS, run the rest of the stage.
   checks:
     name: checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-24.04
+          - os: ubuntu-24.04-arm
+          - os: macos-latest
+          - os: macos-15-intel
+            only: parse,load,toml,yaml,docs,examples,tests
+          - os: windows-latest
+            only: parse,load,toml,yaml,docs,examples,tests
+          - os: windows-11-arm
+            only: parse,load,toml,yaml,docs,examples,tests
 
     steps:
       - uses: actions/checkout@v5
 
-      # The ubuntu image ships shellcheck and the macOS one does not. Under
-      # strict, a check that cannot run is a failure, so it is installed rather
-      # than skipped.
-      - name: Install shellcheck
-        if: runner.os == 'macOS'
-        run: brew install shellcheck
+      # On Linux and macOS the action installs Nix for the policy's devShell,
+      # which is where shellcheck comes from: the same path a user's runner
+      # takes, proven here on every push.
+      - uses: ./
+        with:
+          only: ${{ matrix.only || '' }}
+
+  # The regression suite again, over the supported ranges of jj and Nushell
+  # rather than only the newest, on one runner per operating system. The floors
+  # are promises: jj 0.44 for `jj run`, Nushell 0.115 as the oldest of the
+  # three latest minors. The `checks` job above already runs the suite at
+  # `latest` of both everywhere, so whatever ships next is covered the day it
+  # ships.
+  #
+  # `only: tests` because the rest of the stage judges a tree and has nothing
+  # to say about which versions are installed, and `nix: false` because the
+  # suite needs nothing from the devShell, and Nix would cost each job a minute.
+  versions:
+    name: tests (jj ${{ matrix.pin.jj }}, nu ${{ matrix.pin.nu }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+        pin:
+          - { jj: '0.44.0', nu: 'latest' }
+          - { jj: '0.45.1', nu: 'latest' }
+          - { jj: '0.46.0', nu: 'latest' }
+          - { jj: 'latest', nu: '0.115.0' }
+          - { jj: 'latest', nu: '0.116.1' }
+
+    steps:
+      - uses: actions/checkout@v5
 
       - uses: ./
+        with:
+          only: tests
+          jj-version: ${{ matrix.pin.jj }}
+          nu-version: ${{ matrix.pin.nu }}
+          nix: false
+
+  # The Nix install, built on each system the flake exposes, and the whole
+  # regression suite run against it there, in the build sandbox on Linux.
+  # `nix flake check` only looks at the system it runs on, so a system with no
+  # runner here would be one the flake offers and nothing has ever built.
+  #
+  # The arm64 Linux runner is named by version because it has no `-latest`
+  # label.
+  flake:
+    name: flake (${{ matrix.system }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            os: ubuntu-latest
+          - system: aarch64-linux
+            os: ubuntu-24.04-arm
+          - system: aarch64-darwin
+            os: macos-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # The same commit the action pins, v32.1.0.
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+
+      - run: nix flake check --print-build-logs
 
   # `uses: ./` runs the action straight out of the workspace. Everyone else gets
   # it as a separate download, where $GITHUB_ACTION_PATH points elsewhere and
-  # bin/jj-ci arrives as a copy rather than a symlink. That is the path worth
+  # bin/jj-vet arrives as a copy rather than a symlink. That is the path worth
   # proving, and the only one that caught that copy.
   consumer:
     name: as a published action
@@ -52,7 +127,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-      - uses: renman-ymd/jj-ci@main
+      - uses: renman-ymd/jj-vet@main
 
   # The one job that needs history, and the reason it is a job of its own: a
   # description belongs to a commit, so this is the only stage here with
@@ -70,6 +145,7 @@ jobs:
       - uses: ./
         with:
           stage: commits
+          nix: false
 
   # The fan-out path this repository does not itself use. Without this it would
   # ship having never run.
@@ -84,7 +160,7 @@ jobs:
       - id: plan
         uses: ./plan
 
-      - name: The matrix matches what .jj-ci.toml declares
+      - name: The matrix matches what jj-vet.toml declares
         env:
           MATRIX: ${{ steps.plan.outputs.matrix }}
           COUNT: ${{ steps.plan.outputs.count }}
@@ -93,11 +169,11 @@ jobs:
           set -euo pipefail
 
           # Re-derived from the file by a different route than the one under
-          # test: this reads the TOML directly, plan goes through jj-ci's own
+          # test: this reads the TOML directly, plan goes through jj-vet's own
           # config loader. Agreeing means something; pinning a number would not.
           # nu is on PATH because the plan action put it there.
           expected=$(nu --no-config-file -c \
-            'open --raw .jj-ci.toml | from toml | get checks | transpose name c
+            'open --raw jj-vet.toml | from toml | get checks | transpose name c
              | where { |r| "ci" in ($r.c | get -o stages | default ["push"]) }
              | get name | sort | str join ","')
 

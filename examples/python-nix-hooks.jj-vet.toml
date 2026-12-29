@@ -1,0 +1,70 @@
+# A Python program whose hooks were declared in Nix, with git-hooks.nix.
+#
+# The flake defined five hooks: `ruff format --check`, `ruff check` and
+# `mypy --strict` on every commit, a script checking the message format at
+# commit-msg, and a pre-push script refusing `fixup!` commits. git-hooks.nix
+# writes .pre-commit-config.yaml when someone enters the devShell, so the file
+# is never committed, and the hooks run only for contributors who use Nix. The
+# repository's only workflow mirrored it elsewhere: nothing ran these checks on
+# a pull request.
+#
+# Here they run at the push gate for everyone, and in CI, from a policy that
+# is committed with the code.
+
+[jj-vet]
+version = 1
+toolchain = ".#default"
+
+[filesets]
+PYTHON = 'root-glob:"**/*.py" ~ root-glob:"scripts/**"'
+
+# ruff formats stdin when given `-`, and needs the path to apply per-file
+# settings from ruff.toml.
+[format.ruff]
+command = ["ruff", "format", "--stdin-filename=$path", "-"]
+patterns = ["PYTHON"]
+
+# <scope>: <imperative subject>, at most 72 characters, no trailing
+# punctuation, the scope from a known list.
+#
+# At commit time the old hook let `fixup!` and `!` subjects through, for
+# commits meant to be squashed, and the pre-push hook refused them. Under jj
+# there is no commit time, so one check at the gate does both jobs.
+[checks.message]
+command = '''
+const SCOPES = [ai board eval protocol tests docs build]
+let subject = ($in | default "" | lines | get -o 0 | default "")
+if ($subject =~ '^(fixup!|!)') {
+  error make --unspanned { msg: $"squash this commit before publishing it: ($subject)" }
+}
+let parsed = ($subject | parse --regex '^(?<scope>[a-z]+): (?<rest>.+)$')
+if ($parsed | is-empty) {
+  error make --unspanned { msg: $"expected <scope>: <subject>, got: ($subject)" }
+}
+if ($subject | str length) > 72 or ($subject =~ '[.!?;:]$') {
+  error make --unspanned { msg: $"over 72 characters, or ends in punctuation: ($subject)" }
+}
+if $parsed.0.scope not-in $SCOPES {
+  error make --unspanned { msg: $"unknown scope ($parsed.0.scope); known: ($SCOPES | str join ', ')" }
+}
+'''
+input = "description"
+stages = ["push", "ci"]
+
+[checks.format]
+command = ["ruff", "format", "--check"]
+paths = ["PYTHON"]
+requires = ["ruff"]
+stages = ["push", "ci"]
+
+[checks.lint]
+command = ["ruff", "check"]
+paths = ["PYTHON"]
+requires = ["ruff"]
+stages = ["push", "ci"]
+
+[checks.types]
+command = ["mypy", "--strict", "--ignore-missing-imports"]
+paths = ["PYTHON"]
+requires = ["mypy"]
+stages = ["push", "ci"]

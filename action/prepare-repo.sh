@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Work out which revisions to check in the checkout actions/checkout made.
 #
-# Nothing is written into the checkout: jj-ci keeps its own jj repository
+# Nothing is written into the checkout: jj-vet keeps its own jj repository
 # inside .git and creates it on first use, so this script only has to name a
 # range that both git and jj understand.
 #
-# Writes `revisions` to $GITHUB_OUTPUT and JJ_CI_ENTRY to $GITHUB_ENV.
+# Writes `revisions` to $GITHUB_OUTPUT and JJ_VET_ENTRY to $GITHUB_ENV.
 set -euo pipefail
 
 WORKDIR=${WORKDIR:-.}
@@ -89,7 +89,7 @@ else
   fi
 fi
 
-# mod.nu, never the bin/jj-ci symlink beside it. Whatever fetches an action
+# mod.nu, never the bin/jj-vet symlink beside it. Whatever fetches an action
 # materialises that symlink as a *copy*, and a copy resolves `path self` to
 # bin/, where there are no modules to import. The copy is executable, so testing
 # for that proves nothing; the file that is always right is the real one.
@@ -97,5 +97,5 @@ entry=$ACTION_ROOT/mod.nu
 [ -f "$entry" ] || die "$entry is missing — the action was not fetched whole"
 
 printf 'revisions=%s\n' "$revset" >>"$GITHUB_OUTPUT"
-printf 'JJ_CI_ENTRY=%s\n' "$entry" >>"$GITHUB_ENV"
+printf 'JJ_VET_ENTRY=%s\n' "$entry" >>"$GITHUB_ENV"
 printf 'checking %s revision(s) in %s\n' "$count" "$revset"

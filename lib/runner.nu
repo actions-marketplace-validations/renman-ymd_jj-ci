@@ -1,8 +1,9 @@
 use log.nu *
 use jj.nu
 use cache.nu
-use exec.nu
 use plan.nu
+use toolchain.nu
+use tools.nu [JJ]
 
 export def execute [
   repo: record # { backend, root, jj_root, git_dir }
@@ -11,13 +12,18 @@ export def execute [
   revs: table
   tips: list<string>
   range: string
-  self_cmd: list<string> # how to re-invoke jj-ci inside jj run
+  self_cmd: list<string> # how to re-invoke jj-vet inside jj run
   opts: record # { no_cache, only, verbose, here, jobs, strict }
 ]: nothing -> int {
-  let cache_dir = (cache dir $repo.jj_root $cfg.hash)
-  cache prune $repo.jj_root $cfg.hash
+  let tc = (toolchain resolve $cfg $repo.root ($repo.jj_root | path join ".jj" "jj-vet") $opts.no_cache)
+  if ($tc.note | is-not-empty) { warn $"toolchain: ($tc.note)\n  checks run from PATH instead" }
+  if $tc.kind == "nix" { info $"checks run in the devShell ($tc.ref)" }
+  let cfg = (toolchain apply $cfg $tc)
 
-  let p = (plan build $cfg $stage $revs $tips $range $cache_dir $opts.only $opts.no_cache)
+  let cache_dir = (cache dir $repo.jj_root)
+  cache prune $cache_dir $cfg.checks
+
+  let p = (plan build $cfg $stage $revs $tips $range $cache_dir $opts.only $opts.no_cache $tc)
 
   # Nothing to run is a green run, which on a remote runner is indistinguishable
   # from a stage that passed.
@@ -62,12 +68,11 @@ export def execute [
     mut broke = false
     for e in ($local | where commit == $commit) {
       let check = ($by_name | get $e.check)
-      let stdin = (if $check.input == "description" { jj description $e.commit } else { null })
-      let argv = (exec argv-for $check $e.files)
-      let r = (exec run-one $argv $repo.root $stdin $opts.verbose)
-      verdict $e.change $e.check $r.status (exec fmt-duration $r.seconds)
+      let job = (job $check $e)
+      let r = (toolchain spawn $job.argv $repo.root $job.stdin $opts.verbose $tc)
+      verdict $e.change $e.check $r.status (fmt-duration $r.seconds)
       if $r.status == "fail" and ($r.output | is-not-empty) { print $r.output }
-      if $r.status == "pass" and $check.cache { cache store $cache_dir $e.commit $e.check }
+      if $r.status == "pass" and $check.cache { cache store $cache_dir $check $e.commit }
       $results = ($results | append { check: $e.check, status: $r.status })
       if $r.status == "fail" { $broke = true }
     }
@@ -78,16 +83,18 @@ export def execute [
     return (summary $results)
   }
 
-  let scratch = (cache dir $repo.jj_root $cfg.hash | path join "runs" (random chars --length 8))
+  let scratch = ($repo.jj_root | path join ".jj" "jj-vet" "runs" (random chars --length 8))
   mkdir ($scratch | path join "results")
 
   let plan_file = ($scratch | path join "plan.json")
   {
-    bootstrap: $cfg.bootstrap
-    marker_dir: ($repo.jj_root | path join ".jj" "jj-ci" "bootstrap")
+    bootstrap: (if $cfg.bootstrap == null { null } else {
+      $cfg.bootstrap | insert argv (toolchain argv $cfg.bootstrap.command [] true false)
+    })
     cache_dir: $cache_dir
     results_dir: ($scratch | path join "results")
     verbose: $opts.verbose
+    toolchain: $tc
     revisions: (
       $isolated
       | group-by commit
@@ -95,12 +102,8 @@ export def execute [
       | reduce --fold {} { |row, acc|
           $acc | insert $row.commit ($row.entries | each { |e|
             let check = ($by_name | get $e.check)
-            {
-              check: $e.check
-              change: $e.change
-              argv: (exec argv-for $check $e.files)
-              cache: $check.cache
-            }
+            { check: $e.check, change: $e.change, identity: $check.identity, cache: $check.cache }
+            | merge (job $check $e)
           })
         }
     )
@@ -125,11 +128,11 @@ export def execute [
   # a failing check also makes jj report our plumbing by name; --verbose leaves
   # it attached, since the checks write there.
   let errfile = ($scratch | path join "jj-run.err")
-  let ok = (with-env { JJ_CI_PLAN: $plan_file } {
+  let ok = (with-env { JJ_VET_PLAN: $plan_file } {
     if $opts.verbose {
-      try { ^jj ...$run_args; true } catch { false }
+      try { ^$JJ ...$run_args; true } catch { false }
     } else {
-      try { ^jj ...$run_args err> $errfile; true } catch { false }
+      try { ^$JJ ...$run_args err> $errfile; true } catch { false }
     }
   })
 
@@ -160,7 +163,7 @@ export def execute [
 # Runs inside the isolated copy jj run prepared; everything it needs is in the
 # plan file.
 export def revision []: nothing -> int {
-  let plan = (open --raw $env.JJ_CI_PLAN | from json)
+  let plan = (open --raw $env.JJ_VET_PLAN | from json)
   let commit = $env.JJ_COMMIT_ID
   let entries = ($plan.revisions | get -o $commit | default [])
   if ($entries | is-empty) { return 0 }
@@ -173,10 +176,12 @@ export def revision []: nothing -> int {
   mut results = []
   mut failed = false
   for e in $entries {
-    let r = (exec run-one $e.argv $env.PWD null $plan.verbose)
-    verdict $e.change $e.check $r.status (exec fmt-duration $r.seconds)
+    let r = (toolchain spawn $e.argv $env.PWD $e.stdin $plan.verbose $plan.toolchain)
+    verdict $e.change $e.check $r.status (fmt-duration $r.seconds)
     if $r.status == "fail" and ($r.output | is-not-empty) { print $r.output }
-    if $r.status == "pass" and $e.cache { cache store $plan.cache_dir $commit $e.check }
+    if $r.status == "pass" and $e.cache {
+      cache store $plan.cache_dir { name: $e.check, identity: $e.identity } $commit
+    }
     $results = ($results | append { check: $e.check, status: $r.status })
     if $r.status == "fail" { $failed = true }
   }
@@ -185,12 +190,25 @@ export def revision []: nothing -> int {
   if $failed { 1 } else { 0 }
 }
 
+# What a check becomes for one revision: a description travels on stdin, and
+# files are matched paths, never both.
+def job [check: record, e: record]: nothing -> record {
+  let stdin = (if $check.input == "description" { jj description $e.commit } else { null })
+  {
+    argv: (toolchain argv $check.command $e.files $check.pass-files ($stdin != null))
+    stdin: $stdin
+  }
+}
+
 # The copy has no gitignored state, but is reused between invocations, so this
-# is paid once per fingerprint change.
+# is paid once per fingerprint change, or toolchain change.
 def bootstrap [plan: record]: nothing -> bool {
-  let marker = ($plan.marker_dir | path join ($env.PWD | hash sha256 | str substring 0..15))
+  # jj deletes the slot's state directory whenever it empties the copy (first
+  # use, an interrupted run, --clean), so a record kept there goes with it.
+  let marker = ($env.JJ_WORKSPACE_ROOT | path dirname | path join "state" "jj-vet-bootstrap")
   let want = (
-    ($plan.bootstrap.command | str join " ")
+    ($plan.bootstrap.command | to json --raw)
+    + $plan.toolchain.hash
     + ($plan.bootstrap.fingerprint | each { |f|
         if ($f | path exists) { open --raw $f | hash sha256 } else { "absent" }
       } | str join "")
@@ -199,18 +217,13 @@ def bootstrap [plan: record]: nothing -> bool {
   let have = (if ($marker | path exists) { open --raw $marker | str trim } else { "" })
   if $have == $want { return true }
 
-  let cmd = $plan.bootstrap.command
-  let started = (date now)
-  let r = (^($cmd | first) ...($cmd | skip 1) | complete)
-  if $r.exit_code != 0 {
+  let r = (toolchain spawn $plan.bootstrap.argv $env.PWD null false $plan.toolchain)
+  if $r.status != "pass" {
     verdict ($env.JJ_CHANGE_ID | str substring 0..7) "bootstrap" "fail" "failed"
-    print (($r.stdout + $r.stderr) | str trim)
+    print $r.output
     return false
   }
-  verdict ($env.JJ_CHANGE_ID | str substring 0..7) "bootstrap" "pass" (
-    exec fmt-duration (((date now) - $started) / 1sec)
-  )
-  mkdir ($marker | path dirname)
+  verdict ($env.JJ_CHANGE_ID | str substring 0..7) "bootstrap" "pass" (fmt-duration $r.seconds)
   $want | save --force --raw $marker
   true
 }

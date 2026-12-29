@@ -1,0 +1,38 @@
+# A multi-package Cabal project, its packages listed in cabal.project.
+#
+# The pull-request workflow installed GHC 9.8.4 with a setup action, then ran
+# `cabal build all` and `cabal test all`. The repository already had a flake
+# whose default devShell pins the same compiler, so the policy names it, and a
+# laptop with Nix builds with the compiler CI uses.
+#
+# Not here: coverage upload, issue and pull-request labelling, and the job
+# that bumps package versions after a merge. They act on GitHub, not on a
+# commit.
+
+[jj-vet]
+version = 1
+toolchain = ".#default"
+
+[filesets]
+HASKELL = 'root-glob:"**/*.hs" ~ root-glob:"**/dist-newstyle/**"'
+CABAL = 'root-glob:"**/*.cabal" | root-file:"cabal.project"'
+
+# The isolated copy starts without dist-newstyle/. `cabal update` fetches the
+# package index, and runs again only when cabal.project changes.
+[bootstrap]
+command = ["cabal", "update"]
+fingerprint = ["cabal.project"]
+
+[checks.build]
+command = ["cabal", "build", "all"]
+paths = ["HASKELL", "CABAL"]
+pass-files = false
+requires = ["cabal", "ghc"]
+stages = ["push", "ci"]
+
+[checks.test]
+command = ["cabal", "test", "all"]
+paths = ["HASKELL", "CABAL"]
+pass-files = false
+requires = ["cabal", "ghc"]
+stages = ["ci"]

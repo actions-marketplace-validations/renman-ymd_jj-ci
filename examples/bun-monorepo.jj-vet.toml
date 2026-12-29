@@ -1,0 +1,101 @@
+# A Bun and Turbo monorepo: a NestJS backend and a Next.js frontend under
+# apps/, sharing one bun.lock.
+#
+# Locally, husky ran `bun run typecheck` and lint-staged before each commit,
+# and commitlint on each message. The pull-request workflow was a six-entry
+# matrix, one job per `bun run` task, plus a seventh job that built the
+# frontend with networking switched off, to prove the build fetches nothing.
+#
+# The husky hooks become the "push" stage, and the matrix becomes the "ci"
+# stage. lint-staged's per-file globs become filesets. The workflow can keep
+# one job per check by reading this file with the plan action. Building and
+# packaging the Docker images stays in the workflow: that produces a release,
+# not a verdict on a commit.
+
+[jj-vet]
+version = 1
+
+# Root-relative on purpose: `glob:` is resolved against the directory jj runs
+# in, so it would mean something else when run from apps/backend/.
+[filesets]
+PRETTIER = '''
+  root-glob:"**/*.{ts,tsx,js,jsx,mjs,css,json,md,yml,yaml}"
+  ~ (root-glob:"**/node_modules/**" | root-glob:"**/dist/**"
+     | root-glob:"**/.turbo/**" | root-glob:"**/.next/**"
+     | root-glob:"**/next-env.d.ts" | root-file:"bun.lock")
+'''
+BACKEND_TS = 'root-glob:"apps/backend/{src,test}/**/*.ts"'
+FRONTEND_TS = 'root-glob:"apps/frontend/**/*.{ts,tsx}" ~ root-glob:"**/node_modules/**"'
+TS = 'BACKEND_TS | FRONTEND_TS'
+
+# The isolated copy has no node_modules. This fills it, and runs again only
+# when the lockfile or the root manifest changes.
+[bootstrap]
+command = ["bun", "install", "--frozen-lockfile"]
+fingerprint = ["bun.lock", "package.json"]
+
+[format.prettier]
+command = ["bunx", "prettier", "--stdin-filepath=$path"]
+patterns = ["PRETTIER"]
+
+# commitlint reads the message from stdin when given no file.
+[checks.message]
+command = ["bunx", "commitlint"]
+input = "description"
+stages = ["push", "ci"]
+
+# Turbo decides what to typecheck; `paths` only decides whether to run it.
+[checks.typecheck]
+command = ["bun", "run", "typecheck"]
+paths = ["TS"]
+pass-files = false
+requires = ["bun"]
+stages = ["push", "ci"]
+
+[checks.format]
+command = ["bunx", "prettier", "--check"]
+paths = ["PRETTIER"]
+requires = ["bun"]
+stages = ["push", "ci"]
+
+[checks.lint]
+command = ["bun", "run", "lint:check"]
+paths = ["TS"]
+pass-files = false
+requires = ["bun"]
+stages = ["push", "ci"]
+
+[checks.test]
+command = ["bun", "run", "test"]
+paths = ["TS"]
+pass-files = false
+requires = ["bun"]
+stages = ["ci"]
+
+# Testcontainers needs a running Docker daemon. Without one the check is
+# skipped with a reason; under --strict, as in CI, the skip fails the run.
+[checks.test-integration]
+command = ["bun", "run", "test:integration"]
+requires = ["bun", "docker"]
+skip-if = "if (do { ^docker info } | complete).exit_code == 0 { exit 1 }"
+skip-reason = "no Docker daemon"
+cache = false
+stages = ["ci"]
+
+[checks.build]
+command = ["bun", "run", "build"]
+requires = ["bun"]
+stages = ["ci"]
+
+# Network namespaces are Linux-only and need sudo, so elsewhere the check is
+# skipped. The command itself can stay sh, since it only ever runs on Linux.
+[checks.build-offline]
+command = [
+  "sh", "-c",
+  "sudo env \"PATH=$PATH\" unshare --net -- sh -c 'ip link set lo up && exec bun --filter=@example/frontend run build'",
+]
+requires = ["bun", "sudo", "unshare"]
+skip-if = "if $nu.os-info.name == 'linux' { exit 1 }"
+skip-reason = "needs Linux network namespaces"
+cache = false
+stages = ["ci"]

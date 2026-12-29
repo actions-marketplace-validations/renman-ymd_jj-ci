@@ -1,6 +1,6 @@
 #!/usr/bin/env nu
 
-# Reached through the bin/jj-ci symlink, a bare `path self` reports the
+# Reached through the bin/jj-vet symlink, a bare `path self` reports the
 # symlink's own directory, and every `use` below would look for bin/lib.
 const ROOT = (path self | path expand | path dirname)
 const SELF = (path self | path expand)
@@ -8,226 +8,320 @@ const SELF = (path self | path expand)
 use $"($ROOT)/commands"
 use $"($ROOT)/lib/log.nu" [err]
 use $"($ROOT)/lib/runner.nu"
+use $"($ROOT)/lib/version.nu" [require-nushell require-jj VERSION]
+use $"($ROOT)/lib/complete.nu" *
 
 def self-cmd []: nothing -> list<string> {
   [$nu.current-exe "--no-config-file" $SELF]
 }
 
-const VERDICT = "jj-ci: "
+# The code of an error that only ends a run: what failed has said why already.
+const VERDICT = "jj-vet::verdict"
 
 # Interactively, returning an exit code would print a stray `0`.
 def raise [code: int, msg: string]: nothing -> nothing {
-  if $code != 0 { error make --unspanned { msg: ($VERDICT + $msg) } }
+  if $code != 0 { error make --unspanned { msg: $msg, code: $VERDICT } }
 }
 
 # Run as a script, a raised error has nowhere to surface: nushell renders one
 # only for the module commands. Without this, a refusal — or a git hook that
-# could not read the repository — would be an exit code and nothing else. A
-# run that merely ended in a red verdict has already said so itself.
+# could not read the repository — would be an exit code and nothing else.
+# Printing nushell's own rendering keeps the code, the help and the lines of
+# jj-vet.toml it points at, as the module shows them.
 def fail [e: record]: nothing -> nothing {
-  let msg = ($e | get -o msg | default "")
-  if not ($msg | str starts-with $VERDICT) { err (if ($msg | is-empty) { "failed" } else { $msg }) }
+  if ($e | get -o details.code) != $VERDICT {
+    print -e ($e | get -o rendered | default ($e | get -o msg | default "jj-vet failed"))
+  }
   exit 1
 }
 
-# Run a stage of this repository's checks over a revset.
-export def ci [
-  --stage (-s): string = "push" # stage to run: push, ci, or any name the repo invents
-  --revisions (-r): string # revset to check (default: the unpushed commits)
-  --here # check the working copy as it is, instead of isolated checkouts
-  --fix # run jj fix over the same revisions first
-  --no-cache # ignore remembered green results
-  --only: string = "" # run only these checks (comma-separated)
-  --jobs (-j): int = 1 # revisions to check in parallel; above 1, output is captured
-  --verbose # stream each check's output instead of showing it only on failure
-  --strict # a check that cannot run here fails instead of being skipped
-  --vcs: string = "" # force jj or git, instead of reading the repository
+# Run a stage of this repository's checks over a set of revisions.
+export def vet [
+  --stage (-s): string@"nu-complete jj-vet stage" = "push" # the stage to run: push, ci, or another the policy names
+  --revisions (-r): string # the revset to check (default: your unpushed work)
+  --here # check the working copy as it is, instead of a copy of each revision
+  --fix # run jj fix over the same revisions first; jj repositories only
+  --no-cache # ignore remembered passes; new ones are still remembered
+  --only: string@"nu-complete jj-vet check" = "" # run only these checks, comma-separated
+  --jobs (-j): int = 1 # revisions checked in parallel; above 1, output is shown at the end
+  --verbose # stream each check's output, instead of showing it only on failure
+  --strict # fail on a check that cannot run here, an empty stage, or an empty revset
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
 ]: nothing -> nothing {
+  require-nushell
+  require-jj
   raise (
-    commands ci invoke (self-cmd) $vcs $stage $revisions $here $fix $no_cache (
+    commands vet invoke (self-cmd) $vcs $stage $revisions $here $fix $no_cache (
       $only | split row "," | where { |s| ($s | str trim) != "" }
     ) $verbose $jobs $strict
-  ) "checks failed"
+  ) "Checks failed."
 }
 
-# Checks a stage would run here, without running any of them.
+# List the checks a stage would run here, without running them.
 export def checks [
-  stage: string = "push" # stage to list
-  --json # one line of JSON, for a CI matrix
-  --vcs: string = "" # force jj or git, instead of reading the repository
+  stage: string@"nu-complete jj-vet stage" = "push" # the stage to list
+  --json # print one line of JSON, for a CI matrix
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
 ]: nothing -> any {
+  require-nushell
   let rows = (commands checks invoke $stage $vcs)
   if $json { $rows | to json --raw } else { $rows }
 }
 
-# Run the push stage over what would be published, then `jj git push`.
-export def --wrapped push [...rest: string]: nothing -> nothing {
+# Print the policy with every default applied, as jj-vet reads it.
+export def policy [
+  file?: string # a policy file to read on its own, with no repository (default: this repository's)
+  --json # print one line of JSON
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
+]: nothing -> any {
+  require-nushell
+  let read = (commands policy invoke $file $vcs)
+  if $json { $read | to json --raw } else { $read }
+}
+
+# Run the push stage over what `jj git push` would publish, then publish it.
+export def --wrapped push [
+  ...rest: string # jj-vet's flags, listed by --help, and the arguments of jj git push
+]: nothing -> nothing {
   if ("--help" in $rest) or ("-h" in $rest) {
     print (push-help)
     return
   }
-  raise (commands push invoke (self-cmd) $rest) "push aborted"
+  require-nushell
+  require-jj
+  raise (commands push invoke (self-cmd) $rest) "Push aborted."
 }
 
-# Write a starting .jj-ci.toml in this repository.
+# Write a commented jj-vet.toml at the root of this repository.
 export def init [
-  --detect # start from a hook runner already configured here
-  --force # overwrite an existing file
-  --vcs: string = "" # force jj or git, instead of reading the repository
+  --force # replace an existing jj-vet.toml
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
 ]: nothing -> nothing {
-  raise (commands init invoke $detect $force $vcs) "nothing written"
+  require-nushell
+  raise (commands init invoke $force $vcs) "Nothing written."
 }
 
-# Wire jj-ci in: the two jj aliases, or the git hooks, whichever this is.
+# Print the jj aliases, or in a git repository write the pre-push and commit-msg hooks.
 export def install [
-  --format: string = "both" # toml, nix, or both; jj only
-  --on-path # emit the bare name, for when jj-ci is on PATH; jj only
-  --write # write them with `jj config set --user` instead of printing; jj only
-  --vcs: string = "" # force jj or git, instead of reading the repository
+  --format: string@[toml nix both] = "both" # print the aliases as toml, nix or both; jj only
+  --on-path # make the aliases or the hooks run jj-vet from PATH
+  --write # set the aliases with jj config set --user instead of printing them; jj only
+  --repo # with --write, set them for this repository alone, with jj config set --repo; jj only
+  --quiet # say nothing when it succeeds, whether or not it had anything to write
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
 ]: nothing -> nothing {
+  require-nushell
   raise (
-    commands install invoke ($ROOT | path join "bin" "jj-ci") (self-cmd) $format $on_path $write $vcs
-  ) "not installed"
+    commands install invoke (self-cmd) $format $on_path $write $repo $quiet $vcs
+  ) "Not installed."
 }
 
-# Shell completions for the jj aliases. Nushell only — see --help.
+# Print Nushell completions for jj-vet and its two jj aliases.
 export def completions [
-  shell: string = "nushell" # nushell
-  --ci-alias: string = "ci" # name you gave the ci alias
-  --push-alias: string = "push" # name you gave the push alias
+  shell: string@[nushell] = "nushell" # the shell to complete in; only nushell is supported
+  --vet-alias: string = "vet" # the name of your vet alias
+  --push-alias: string = "push" # the name of your push alias
 ]: nothing -> string {
-  commands completions invoke $shell $ci_alias $push_alias
+  require-nushell
+  commands completions invoke $shell $vet_alias $push_alias
 }
 
-# Report what jj-ci can and cannot do in this repository.
+# Report what jj-vet can and cannot do in this repository.
 export def doctor [
-  --vcs: string = "" # force jj or git, instead of reading the repository
+  --strict # fail on any problem reported, not only on a policy that cannot be read
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
 ]: nothing -> nothing {
+  require-nushell
   raise (
-    commands doctor invoke ($ROOT | path join "bin" "jj-ci") $vcs
-  ) "this repository has a problem"
+    commands doctor invoke $SELF $vcs $strict
+  ) "This repository has a problem."
 }
 
-# Run a git hook. `jj-ci install` writes these into .git/hooks; the pre-push
-# one is fed the refs git is about to send, on stdin.
-export def "hook pre-push" []: nothing -> nothing {
-  raise (commands hook pre-push (self-cmd) (stdin-text)) "push aborted"
+# Run as git's pre-push hook: the push stage over the refs git is about to send.
+export def "hook pre-push" [
+  --refs: string # the lines git sent on stdin, from a hook that cannot start nu with --stdin
+]: [nothing -> nothing, string -> nothing] {
+  let piped = $in
+  let given = (if $refs != null { $refs } else { $piped })
+  require-nushell
+  # git hands the refs over on stdin, which reaches a script only when nu was
+  # started with --stdin. Reading nothing would let every push through.
+  if $given == null {
+    error make --unspanned {
+      msg: "The pre-push hook cannot see what is being pushed."
+      code: "jj-vet::hook::stdin"
+      help: "It must start nu with --stdin, or pass git's lines with --refs. Run `jj-vet install` to write it again."
+    }
+  }
+  require-jj
+  raise (commands hook pre-push (self-cmd) $given) "Push aborted."
 }
 
+# Run as git's commit-msg hook: every description check over the proposed message.
 export def "hook commit-msg" [
   file: string # the file holding the proposed message
 ]: nothing -> nothing {
-  raise (commands hook commit-msg $file) "commit aborted"
+  require-nushell
+  raise (commands hook commit-msg $file) "Commit aborted."
 }
 
-# A `main` subcommand is handed nothing in `$in`, whatever is piped at it.
-def stdin-text []: nothing -> string {
-  try { open --raw /dev/stdin } catch { "" }
-}
 
-export def main []: nothing -> nothing {
-  print $"jj-ci — local checks for jj and git repositories
+# Print an overview of jj-vet's commands.
+export def main [
+  --version # print jj-vet's name and release instead
+]: nothing -> nothing {
+  if $version {
+    print $"jj-vet ($VERSION)"
+    return
+  }
+  print $"jj-vet — local checks for jj and git repositories
 
-  (ansi cyan)jj ci(ansi reset) [--stage S] [-r REVSET] [--here] [--fix]    run a stage
-  (ansi cyan)jj push(ansi reset) [jj git push args…] [--no-verify]        gate, then publish
+In a jj repository, through the aliases `jj-vet install` prints:
+  (ansi cyan)jj vet(ansi reset) [-s STAGE] [-r REVSET] [--here] [--fix]   run a stage of checks
+  (ansi cyan)jj push(ansi reset) [jj git push arguments…]                 run the push stage, then publish
 
-In a git repository the gate is the pre-push hook instead, and `jj-ci ci` is
-how you run a stage by hand.
+In a git repository, `git push` runs the push stage through the pre-push hook,
+and `jj-vet vet` runs a stage by hand.
 
-  (ansi cyan)jj-ci checks(ansi reset) [stage] [--json]          list a stage without running it
-  (ansi cyan)jj-ci init(ansi reset) [--detect]                 write a .jj-ci.toml here
-  (ansi cyan)jj-ci install(ansi reset)                         the jj aliases, or the git hooks
-  (ansi cyan)jj-ci completions(ansi reset) nushell             completions for those aliases
-  (ansi cyan)jj-ci doctor(ansi reset)                          what works here, what does not
+  (ansi cyan)jj-vet checks(ansi reset) [STAGE] [--json]   list a stage's checks without running them
+  (ansi cyan)jj-vet policy(ansi reset) [FILE] [--json]    print the policy with every default applied
+  (ansi cyan)jj-vet init(ansi reset)                      write a commented jj-vet.toml
+  (ansi cyan)jj-vet install(ansi reset)                   print the jj aliases, or write the git hooks
+  (ansi cyan)jj-vet completions(ansi reset) nushell       print Nushell completions
+  (ansi cyan)jj-vet doctor(ansi reset)                    report what works here and what does not
 
-Add --help to any of them. Policy lives in .jj-ci.toml, at the repository root,
-and is the same file whichever of the two you drive. In nushell, `use ($ROOT)`
-gives the same commands with native help."
+Add --help to any command for its flags. The policy is jj-vet.toml, at the
+root of the repository, whether you drive it with jj or with git. In Nushell,
+`use ($ROOT)` gives the same commands.
+
+Documentation: https://renman-ymd.github.io/jj-vet/"
 }
 
 def push-help []: nothing -> string {
-  $"jj push [jj git push arguments…]
+  "jj push [jj git push arguments…]
 
 Runs the push stage over exactly what `jj git push` would publish, then
-publishes it. Unknown arguments go to jj untouched.
+publishes it. Arguments jj-vet does not recognise go to jj unchanged.
 
-  --no-verify     publish without running anything
+  --no-verify     publish without running any check
   --no-tug        do not move the nearest bookmark forward
-  --fix           run jj fix over the published range first
-  --stage S       run a stage other than push
-  --only NAME     run only this check \(repeatable)
-  --no-cache      ignore remembered green results
+  --fix           run jj fix over your unpushed work first
+  --stage S       run stage S instead of push
+  --only NAME     run only this check; repeatable, and NAME may be comma-separated
+  --no-cache      ignore remembered passes
   --jobs N        check N revisions in parallel
   --verbose       stream each check's output
-  --dry-run       forwarded to jj; asks what would be pushed and runs nothing"
+  --dry-run       passed to jj: report what would be pushed, and run no checks"
 }
 
-# Unexported on purpose: exporting them would put `jj-ci main ci` in the
-# module's namespace, and a script dispatches `main <sub>` either way.
+# Unexported on purpose: exporting them would put `jj-vet main vet` in the
+# module's namespace, and a script dispatches `main <sub>` either way. A
+# script's --help reads only these, so each repeats the description of the
+# command it wraps, and a case in tests/cases-setup.nu holds them to it.
 
-def "main ci" [
-  --stage (-s): string = "push"
-  --revisions (-r): string
-  --here
-  --fix
-  --no-cache
-  --only: string = ""
-  --jobs (-j): int = 1
-  --verbose
-  --strict
-  --vcs: string = ""
+# Run a stage of this repository's checks over a set of revisions.
+def "main vet" [
+  --stage (-s): string@"nu-complete jj-vet stage" = "push" # the stage to run: push, ci, or another the policy names
+  --revisions (-r): string # the revset to check (default: your unpushed work)
+  --here # check the working copy as it is, instead of a copy of each revision
+  --fix # run jj fix over the same revisions first; jj repositories only
+  --no-cache # ignore remembered passes; new ones are still remembered
+  --only: string@"nu-complete jj-vet check" = "" # run only these checks, comma-separated
+  --jobs (-j): int = 1 # revisions checked in parallel; above 1, output is shown at the end
+  --verbose # stream each check's output, instead of showing it only on failure
+  --strict # fail on a check that cannot run here, an empty stage, or an empty revset
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
 ]: nothing -> nothing {
   try {
-    (ci --stage $stage --revisions $revisions --here=$here --fix=$fix
+    (vet --stage $stage --revisions $revisions --here=$here --fix=$fix
         --no-cache=$no_cache --only $only --jobs $jobs --verbose=$verbose
         --strict=$strict --vcs $vcs)
   } catch { |e| fail $e }
 }
 
-def "main checks" [stage: string = "push", --json, --vcs: string = ""]: nothing -> nothing {
+# List the checks a stage would run here, without running them.
+def "main checks" [
+  stage: string@"nu-complete jj-vet stage" = "push" # the stage to list
+  --json # print one line of JSON, for a CI matrix
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
+]: nothing -> nothing {
   try { print (checks $stage --json=$json --vcs $vcs) } catch { |e| fail $e }
 }
 
-def --wrapped "main push" [...rest: string]: nothing -> nothing {
+# Print the policy with every default applied, as jj-vet reads it.
+def "main policy" [
+  file?: string # a policy file to read on its own, with no repository (default: this repository's)
+  --json # print one line of JSON
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
+]: nothing -> nothing {
+  try { print (policy $file --json=$json --vcs $vcs) } catch { |e| fail $e }
+}
+
+# Run the push stage over what `jj git push` would publish, then publish it.
+def --wrapped "main push" [
+  ...rest: string # jj-vet's flags, listed by --help, and the arguments of jj git push
+]: nothing -> nothing {
   try { push ...$rest } catch { |e| fail $e }
 }
 
-def "main init" [--detect, --force, --vcs: string = ""]: nothing -> nothing {
-  try { init --detect=$detect --force=$force --vcs $vcs } catch { |e| fail $e }
-}
-
-def "main install" [
-  --format: string = "both"
-  --on-path
-  --write
-  --vcs: string = ""
+# Write a commented jj-vet.toml at the root of this repository.
+def "main init" [
+  --force # replace an existing jj-vet.toml
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
 ]: nothing -> nothing {
-  try { install --format $format --on-path=$on_path --write=$write --vcs $vcs } catch { |e| fail $e }
+  try { init --force=$force --vcs $vcs } catch { |e| fail $e }
 }
 
-def "main hook pre-push" []: nothing -> nothing {
-  try { hook pre-push } catch { |e| fail $e }
+# Print the jj aliases, or in a git repository write the pre-push and commit-msg hooks.
+def "main install" [
+  --format: string@[toml nix both] = "both" # print the aliases as toml, nix or both; jj only
+  --on-path # make the aliases or the hooks run jj-vet from PATH
+  --write # set the aliases with jj config set --user instead of printing them; jj only
+  --repo # with --write, set them for this repository alone, with jj config set --repo; jj only
+  --quiet # say nothing when it succeeds, whether or not it had anything to write
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
+]: nothing -> nothing {
+  try {
+    (install --format $format --on-path=$on_path --write=$write --repo=$repo --quiet=$quiet
+      --vcs $vcs)
+  } catch { |e| fail $e }
 }
 
-def "main hook commit-msg" [file: string]: nothing -> nothing {
+# Run as git's pre-push hook: the push stage over the refs git is about to send.
+def "main hook pre-push" [
+  --refs: string # the lines git sent on stdin, from a hook that cannot start nu with --stdin
+]: [nothing -> nothing, string -> nothing] {
+  let piped = $in
+  try { $piped | hook pre-push --refs $refs } catch { |e| fail $e }
+}
+
+# Run as git's commit-msg hook: every description check over the proposed message.
+def "main hook commit-msg" [
+  file: string # the file holding the proposed message
+]: nothing -> nothing {
   try { hook commit-msg $file } catch { |e| fail $e }
 }
 
+# Print Nushell completions for jj-vet and its two jj aliases.
 def "main completions" [
-  shell: string = "nushell"
-  --ci-alias: string = "ci"
-  --push-alias: string = "push"
+  shell: string@[nushell] = "nushell" # the shell to complete in; only nushell is supported
+  --vet-alias: string = "vet" # the name of your vet alias
+  --push-alias: string = "push" # the name of your push alias
 ]: nothing -> nothing {
-  try { completions $shell --ci-alias $ci_alias --push-alias $push_alias } catch { |e| fail $e }
+  try { completions $shell --vet-alias $vet_alias --push-alias $push_alias } catch { |e| fail $e }
 }
 
-def "main doctor" [--vcs: string = ""]: nothing -> nothing {
-  try { doctor --vcs $vcs } catch { |e| fail $e }
+# Report what jj-vet can and cannot do in this repository.
+def "main doctor" [
+  --strict # fail on any problem reported, not only on a policy that cannot be read
+  --vcs: string@[jj git] = "" # treat the repository as jj or git, instead of detecting it
+]: nothing -> nothing {
+  try { doctor --strict=$strict --vcs $vcs } catch { |e| fail $e }
 }
 
 def "main __revision" []: nothing -> nothing {
-  if ($env | get -o JJ_CI_PLAN) == null {
-    err "__revision is run by jj-ci itself, inside jj run"
+  if ($env | get -o JJ_VET_PLAN) == null {
+    err "__revision is run by jj-vet itself, inside jj run"
     exit 2
   }
   exit (runner revision)

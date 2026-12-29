@@ -1,0 +1,86 @@
+# The documentation site, published to GitHub Pages by
+# .github/workflows/docs.yml. Build it with `nix develop .#ci -c hugo server`;
+# the devShell provides Hugo and points HUGO_THEMESDIR at the pinned Hextra.
+#
+# The pages are the Markdown under docs/, which also reads as it stands on
+# GitHub, so a relative link works in both places. The research notes in
+# docs/research/ are for maintainers and are not published. site/ holds what
+# only the site needs: the ADRs' section page, and templates.
+
+baseURL: https://renman-ymd.github.io/jj-vet/
+title: jj-vet
+locale: en-GB
+theme: hextra
+enableRobotsTXT: true
+disableKinds:
+  - taxonomy
+  - term
+
+# Hextra gives the sidebar layout to pages of type `docs`; every page here is
+# one.
+cascade:
+  - target:
+      path: '{/,/**}'
+    type: docs
+
+module:
+  mounts:
+    - source: docs
+      target: content
+      files:
+        - '! research/**'
+    - source: site/content
+      target: content
+    - source: site/layouts
+      target: layouts
+    - source: examples
+      target: assets/examples
+
+markup:
+  highlight:
+    noClasses: false
+  goldmark:
+    renderer:
+      unsafe: false
+
+menu:
+  main:
+    - name: Tutorial
+      pageRef: /tutorials
+      weight: 1
+    - name: How-to guides
+      pageRef: /how-to
+      weight: 2
+    - name: Reference
+      pageRef: /reference
+      weight: 3
+    - name: Explanation
+      pageRef: /explanation
+      weight: 4
+    - name: Search
+      weight: 5
+      params:
+        type: search
+    - name: GitHub
+      weight: 6
+      url: https://github.com/renman-ymd/jj-vet
+      params:
+        icon: github
+
+params:
+  navbar:
+    displayTitle: true
+    displayLogo: false
+  footer:
+    displayCopyright: false
+    displayPoweredBy: false
+  page:
+    width: wide
+  theme:
+    default: system
+    displayToggle: true
+  editURL:
+    enable: false
+  highlight:
+    copy:
+      enable: true

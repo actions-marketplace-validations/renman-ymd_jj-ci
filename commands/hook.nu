@@ -8,17 +8,17 @@ use $"($LIB)/log.nu" *
 use $"($LIB)/jj.nu"
 use $"($LIB)/git.nu"
 use $"($LIB)/vcs.nu"
-use $"($LIB)/config.nu"
+use $"($LIB)/policy.nu"
 use $"($LIB)/render.nu"
 use $"($LIB)/runner.nu"
-use $"($LIB)/plan.nu"
-use $"($LIB)/exec.nu"
+use $"($LIB)/toolchain.nu"
+use $"($LIB)/tools.nu" [GIT]
 
 export def pre-push [self_cmd: list<string>, stdin_text: string]: nothing -> int {
-  # Before anything is prepared: a branch without a policy is one jj-ci has
+  # Before anything is prepared: a branch without a policy is one jj-vet has
   # nothing to say about, and it should cost nothing to push.
   let root = (vcs workspace-root "git")
-  if (config find $root) == null { return 0 }
+  if (policy find $root) == null { return 0 }
 
   let repo = (vcs detect "git")
   cd $repo.jj_root
@@ -36,7 +36,7 @@ export def pre-push [self_cmd: list<string>, stdin_text: string]: nothing -> int
   let revs = (jj revisions $revset)
   if ($revs | is-empty) { return 0 }
 
-  let cfg = (config load $repo.root)
+  let cfg = (policy load $repo.root)
   render ensure $cfg
 
   let label = ($input.targets | each { |t| short $t.remote_ref } | str join ", ")
@@ -60,33 +60,33 @@ export def commit-msg [path: string]: nothing -> int {
   # A message is read, never a revision, so this hook never needs the jj side
   # of the repository prepared.
   let root = (vcs workspace-root "git")
-  if (config find $root) == null { return 0 }
+  if (policy find $root) == null { return 0 }
 
-  let checks = (
-    config load $root
-    | get checks
-    | where enabled
-    | where input == "description"
-  )
+  let cfg = (policy load $root)
+  let checks = ($cfg.checks | where enabled | where input == "description")
   if ($checks | is-empty) { return 0 }
 
   if not ($path | path exists) {
-    err $"the commit-msg hook was given ($path), which does not exist"
-    return 1
+    error make --unspanned {
+      msg: $"The commit-msg hook was given ($path), which does not exist."
+      code: "jj-vet::io::not_found"
+      help: "git passes the file holding the proposed message; run the hook through git."
+    }
   }
   let message = (message-of $root $path)
 
   title "commit message"
+  let tc = (toolchain resolve $cfg $root (git common-dir | path join "jj-vet") false)
   mut results = []
   for c in $checks {
-    let status = (plan environment-status $c)
+    let status = (toolchain status $c $tc)
     if $status.status != "ok" {
       verdict "—" $c.name "skip" $status.reason
       $results = ($results | append { check: $c.name, status: "skip" })
       continue
     }
-    let r = (exec run-one $c.command $root $message false)
-    verdict "—" $c.name $r.status (exec fmt-duration $r.seconds)
+    let r = (toolchain spawn (toolchain argv $c.command [] $c.pass-files true) $root $message false $tc)
+    verdict "—" $c.name $r.status (fmt-duration $r.seconds)
     if $r.status == "fail" and ($r.output | is-not-empty) { print $r.output }
     $results = ($results | append { check: $c.name, status: $r.status })
   }
@@ -114,7 +114,7 @@ def message-of [root: string, path: string]: nothing -> string {
 }
 
 def comment-char [root: string]: nothing -> string {
-  let r = (^git -C $root config --get core.commentChar | complete)
+  let r = (^$GIT -C $root config --get core.commentChar | complete)
   let value = ($r.stdout | str trim)
   # "auto" picks a character per message; the default is the one it starts from.
   if $r.exit_code != 0 or ($value | is-empty) or $value == "auto" { "#" } else { $value }

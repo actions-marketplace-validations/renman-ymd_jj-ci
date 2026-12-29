@@ -1,43 +1,22 @@
-# Both templates start on the line after their opening delimiter: a nushell raw
+# The skeleton starts on the line after its opening delimiter: a nushell raw
 # string cannot begin with `#` directly after `r#'`. The leading newline is
 # trimmed before the file is written.
 
 const LIB = path self "../lib"
 use $"($LIB)/log.nu" *
 use $"($LIB)/vcs.nu"
-use $"($LIB)/detect.nu"
-
-const RUNNER_TEMPLATE = r#'
-# jj-ci policy for this repository.
-#
-# Wired to @NAME@, detected from @MARKER@.
-#
-# workspace = true because @NAME@ is built on git: it wants a repository and an
-# index, and the copy `jj run` checks out is a plain directory with neither. So
-# this check looks at your working copy rather than at the revision being
-# published. Declaring the underlying tools directly (see the examples that
-# ship with jj-ci) is what gets you the revision-accurate version.
-
-[jj-ci]
-version = 1
-
-[checks.@NAME@]
-command = [@COMMAND@]
-workspace = true
-requires = ["@BIN@"]
-pass-files = @PASSFILES@
-'#
 
 const SKELETON = r#'
-# jj-ci policy for this repository.
+# jj-vet policy for this repository.
 #
 # Checks run when you publish: `jj push` runs the "push" stage over what would
-# reach the remote, and `jj ci` runs the "ci" stage on demand. A check is just
-# a command; jj-ci decides which revisions to run it on and gets out of the way.
+# reach the remote, and `jj vet` runs the same stage on demand, over your
+# unpushed work. The GitHub action runs the "ci" stage. A check is just a
+# command; jj-vet decides which revisions to run it on and gets out of the way.
 #
-# Full key reference: the README that ships with jj-ci.
+# Every key: https://renman-ymd.github.io/jj-vet/reference/policy/
 
-[jj-ci]
+[jj-vet]
 version = 1
 
 # Named filesets, rendered into jj so that `jj fix`, the checks below, and
@@ -62,13 +41,13 @@ SOURCES = 'root-glob:"src/**/*" ~ root-glob:"**/node_modules/**"'
 
 [checks.build]
 command = ["make", "build"]
-# stages = ["push"]        # push (the gate) | ci (jj ci) | any name you invent
+# stages = ["push"]        # push (the gate) | ci (the GitHub action) | your own
 # scope = "tip"            # tip: the commit being published | each: every one
 # paths = ["SOURCES"]      # skip the check when nothing matching changed…
 # pass-files = true        # …and append the matching paths to the command
 # requires = ["make"]      # skip when a tool is not on PATH
-# skip-if = ["sh", "-c", "test -z \"$CI\""]
-# skip-reason = "only outside CI"
+# skip-if = 'if ($env.CI? | is-not-empty) { exit 1 }'   # skip when this exits 0…
+# skip-reason = "runs in CI only"                        # …and say why
 # cache = true             # remember that this commit passed this check
 # workspace = true         # run in the real working copy, not an isolated one
 
@@ -78,36 +57,25 @@ command = ["make", "build"]
 # input = "description"    # the description arrives on stdin, no checkout
 '#
 
-export def invoke [detect_runner: bool, force: bool, backend: string]: nothing -> int {
+export def invoke [force: bool, backend: string]: nothing -> int {
   let root = (vcs workspace-root $backend)
-  let dest = ($root | path join ".jj-ci.toml")
+  let dest = ($root | path join "jj-vet.toml")
 
   if ($dest | path exists) and (not $force) {
-    err $"($dest) already exists — pass --force to replace it"
-    return 1
+    error make --unspanned {
+      msg: $"($dest) already exists."
+      code: "jj-vet::io::conflict"
+      help: "Pass --force to replace it with the commented template."
+    }
   }
 
-  let found = (if $detect_runner { detect probe $root } else { null })
-  let body = (if $found != null { runner-template $found } else { $SKELETON })
-  ($body | str trim --left) + "\n" | save --force --raw $dest
+  ($SKELETON | str trim --left) + "\n" | save --force --raw $dest
 
   print $"(ansi green)✓(ansi reset) wrote ($dest)"
-  if $found != null {
-    info $"wired to ($found.name), detected from ($found.marker)"
-  }
   if (vcs backend $backend) == "jj" {
-    info "edit it, then run `jj ci` to try it, or `jj push` to gate a publish"
+    info "edit it, then run `jj vet` to try it, or `jj push` to gate a publish"
   } else {
-    info "edit it, then run `jj-ci ci` to try it, and `jj-ci install` to gate `git push`"
+    info "edit it, then run `jj-vet vet` to try it, and `jj-vet install` to gate `git push`"
   }
   0
-}
-
-def runner-template [found: record]: nothing -> string {
-  $RUNNER_TEMPLATE
-  | str replace --all "@NAME@" $found.name
-  | str replace --all "@MARKER@" $found.marker
-  | str replace --all "@BIN@" $found.bin
-  | str replace --all "@COMMAND@" ($found.command | each { |a| $'"($a)"' } | str join ", ")
-  | str replace --all "@PASSFILES@" (if $found.pass-files { "true" } else { "false" })
 }

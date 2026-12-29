@@ -1,61 +1,38 @@
-# jj-ci
+# jj-vet
 
-Local checks for [jujutsu](https://docs.jj-vcs.dev) repositories: a pre-push
-gate and an on-demand CI runner, driven by a versioned `.jj-ci.toml` in each
-repository — and the same file, unchanged, running on GitHub Actions.
+Checks for [jujutsu](https://docs.jj-vcs.dev) and git repositories, declared
+once in a versioned `jj-vet.toml` and run when work is published: before
+`jj push`, before `git push`, and in GitHub Actions.
 
-The tool knows nothing about any language, formatter or test runner. A check is
-a command; jj-ci decides which revisions to run it on, materialises them, and
-reports what happened.
+jj-vet knows nothing about any language, formatter or test runner. A check is
+a command; jj-vet decides which revisions to run it on, checks each one out
+without touching your working copy, and reports what happened.
 
-It also runs in a **plain git repository**, with no `.jj` anywhere and nobody on
-the team using jj. The gate is then the `pre-push` hook and the policy is the
-same file: [git.md](docs/git.md).
-
-## The gate is `jj push`, not `jj commit`
-
-jj has no hooks, and a pre-commit hook would not fit it if it did. A commit
-exists the moment a file is saved, `jj describe` and `jj squash` rewrite commits
-afterwards, and intermediate commits are allowed to be broken — that freedom is
-the point of the tool.
-
-The moment that really corresponds to a git pre-commit hook is **publication**.
-So the gate is `jj push`, and it checks exactly what `jj git push` is about to
-send. The [reasoning, in full](docs/design.md).
-
-Driving git, the same argument lands on `pre-push`, which is a hook git already
-has. `commit-msg` is there too, since a message is worth catching while
-`--amend` is still a one-liner — but it is the fast feedback, not the gate.
+**Documentation: <https://renman-ymd.github.io/jj-vet/>**
 
 ## Quick start
 
-```bash
-cd some-jj-repo
-jj-ci init          # writes a commented .jj-ci.toml
-jj-ci init --detect # …or starts from a pre-commit / lefthook / hk config
-$EDITOR .jj-ci.toml
-jj ci               # run the push stage now
-jj push             # run it, then publish
-jj-ci doctor        # what works here, and what does not
+In a jj repository, with the [jj aliases](https://renman-ymd.github.io/jj-vet/how-to/jj-aliases/)
+installed:
+
+```text
+jj-vet init       # write a commented jj-vet.toml
+jj vet            # run the push stage over your unpushed work
+jj push           # run it over what jj git push would send, then send it
 ```
 
-A repository with no `.jj-ci.toml` is untouched: `jj push` there tugs the
-nearest bookmark forward and calls `jj git push`, much like the common alias it
-replaces.
+In a git repository, where nobody needs to use jj:
 
-In a git repository the shape is the same, with `git push` as the gate:
-
-```bash
-cd some-git-repo
-jj-ci init
-jj-ci install       # writes the pre-push and commit-msg hooks
-git push            # runs the push stage, then publishes
+```text
+jj-vet init
+jj-vet install    # write the pre-push and commit-msg hooks
+git push          # runs the push stage, then publishes
 ```
 
-## A policy, in miniature
+## A policy
 
 ```toml
-[jj-ci]
+[jj-vet]
 version = 1
 
 [filesets]
@@ -68,53 +45,34 @@ stages = ["push", "ci"]
 
 [checks.message]
 command = ["bunx", "commitlint"]
-input = "description"      # the description on stdin, no checkout
+input = "description"
 ```
 
-Every key, and two worked examples: [the config file](docs/config.md).
-
-## On GitHub Actions
+The same file runs in CI:
 
 ```yaml
 - uses: actions/checkout@v5
-- uses: renman-ymd/jj-ci@v1
+- uses: renman-ymd/jj-vet@v2
 ```
-
-That runs the `ci` stage over what the event added. There is no install step —
-the action *is* the tool. A second action, `renman-ymd/jj-ci/plan@v1`, reads the
-same file and emits the stage as a job matrix, so you can run one GitHub job per
-check without the list existing twice. See [the GitHub
-action](docs/github-actions.md).
-
-## Documentation
-
-| Page | Covers |
-| --- | --- |
-| [install.md](docs/install.md) | the module, the two jj aliases, nushell completions |
-| [config.md](docs/config.md) | `.jj-ci.toml`: checks, stages, filesets, formatters |
-| [commands.md](docs/commands.md) | `jj push`, `jj ci`, `jj-ci checks`, tugging |
-| [git.md](docs/git.md) | driving a git repository: the hooks, and what differs |
-| [github-actions.md](docs/github-actions.md) | the action, the matrix, checkout depth |
-| [design.md](docs/design.md) | why it is shaped this way, how it runs things, prior art |
 
 ## Requirements
 
-jj **0.44+** (`jj run --ignore-changes`, `--passthrough`) and nushell. Developed
-and tested against jj 0.45.1 and nushell 0.115.1. No colocated git repository is
-needed, unlike the git-worktree approaches this replaces.
+jj 0.44 or later and Nushell 0.115 or later, on Linux, macOS or Windows, on
+x64 or arm64. jj is needed as a program even in a git repository. Nix is never
+required, though jj-vet can use it.
 
-jj is required as a program, not as your version control system: in a git
-repository jj-ci keeps a jj repository of its own inside `.git`, and your
-working tree never sees it.
+## Documentation
 
-## Prior art
+- [Tutorial](https://renman-ymd.github.io/jj-vet/tutorials/first-gate/): gate
+  your first push.
+- [How-to guides](https://renman-ymd.github.io/jj-vet/how-to/): install, git
+  repositories, GitHub Actions, Nix, writing checks.
+- [Reference](https://renman-ymd.github.io/jj-vet/reference/): every key,
+  command, flag and action input, and example policies.
+- [Explanation](https://renman-ymd.github.io/jj-vet/explanation/): why the gate
+  is the push, and how a run works.
 
-[`jj run`](https://docs.jj-vcs.dev/latest/design/run/) is the primitive this is
-built on. [jj-hooks](https://github.com/mattwilkinsonn/jj-hooks),
-[jj-pre-push](https://github.com/acarapetis/jj-pre-push) and
-[aazuspan's write-up](https://www.aazuspan.dev/blog/automating-pre-push-checks-with-jujutsu/)
-reach the same conclusion about *when* to check, by other means —
-[compared here](docs/design.md#prior-art).
+The same pages are in [`docs/`](docs/), as Markdown.
 
 ## License
 

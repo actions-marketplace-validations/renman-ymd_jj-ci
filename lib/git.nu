@@ -4,41 +4,52 @@
 # it is looking at is a jj repository like any other.
 
 use log.nu [info]
+use tools.nu [JJ GIT]
 
 # Past this many, the refs jj leaves in the git repository are tidied.
 const KEEP_REF_LIMIT = 100
 
 # Bumped when the shape of the repository below changes, so that one built by
-# an older jj-ci is rebuilt rather than used.
+# an older jj-vet is rebuilt rather than used.
 const LAYOUT = "2"
 const ZERO = '^0{40,64}$'
 const ZERO_SHA = "0000000000000000000000000000000000000000"
 
 # jj imports refs/heads, refs/tags and refs/remotes and nothing else, so a
 # commit that has to reach it arrives as a branch, for as long as that takes.
-const WORKTREE_REF = "refs/heads/jj-ci-worktree"
+const WORKTREE_REF = "refs/heads/jj-vet-worktree"
 
 export def root []: nothing -> string {
-  let r = (^git rev-parse --show-toplevel | complete)
-  if $r.exit_code != 0 { error make { msg: "not inside a git repository" } }
+  let r = (^$GIT rev-parse --show-toplevel | complete)
+  if $r.exit_code != 0 { outside }
   $r.stdout | str trim
 }
 
 # Every worktree of one repository shares a single shadow: --git-common-dir
 # resolves to the main .git from inside any of them.
 export def common-dir []: nothing -> string {
-  let r = (^git rev-parse --path-format=absolute --git-common-dir | complete)
-  if $r.exit_code != 0 { error make { msg: "not inside a git repository" } }
+  let r = (^$GIT rev-parse --path-format=absolute --git-common-dir | complete)
+  if $r.exit_code != 0 { outside }
   $r.stdout | str trim
 }
 
+# Detection falls back to git when it finds no jj repository, so this is also
+# what standing in neither looks like.
+def outside [] {
+  error make --unspanned {
+    msg: "Not inside a git repository."
+    code: "jj-vet::repo::not_found"
+    help: "Run this from inside a jj or git repository."
+  }
+}
+
 export def shadow-path [common_dir: string]: nothing -> string {
-  $common_dir | path join "jj-ci" "shadow"
+  $common_dir | path join "jj-vet" "shadow"
 }
 
 export def ensure-shadow [common_dir: string, root: string]: nothing -> string {
   let shadow = (shadow-path $common_dir)
-  let stamp = ($common_dir | path join "jj-ci" "layout")
+  let stamp = ($common_dir | path join "jj-vet" "layout")
   let built = (if ($stamp | path exists) { open --raw $stamp | str trim } else { "" })
 
   if ($shadow | path join ".jj" | path exists) {
@@ -48,11 +59,13 @@ export def ensure-shadow [common_dir: string, root: string]: nothing -> string {
 
   # jj creates the destination, but not the directory above it.
   mkdir $shadow
-  let r = (with-env (identity $root) { ^jj git init $shadow --git-repo $common_dir | complete })
+  let r = (with-env (identity $root) { ^$JJ git init $shadow --git-repo $common_dir | complete })
   if $r.exit_code != 0 {
     rm -rf $shadow
-    error make {
-      msg: $"could not create the jj repository jj-ci keeps for this git repository:\n($r.stderr | str trim)"
+    error make --unspanned {
+      msg: $"Could not create the jj repository jj-vet keeps at ($shadow)."
+      code: "jj-vet::jj::failed"
+      help: $"jj said: ($r.stderr | str trim)"
     }
   }
 
@@ -65,10 +78,14 @@ export def ensure-shadow [common_dir: string, root: string]: nothing -> string {
   # patterns into the copies it checks out, so an emptied workspace would hand
   # every check an empty tree — and a check that globs for its inputs passes
   # on one, silently, which is the worst way for a gate to fail.
-  let s = (with-env (identity $root) { ^jj -R $shadow new 'root()' | complete })
+  let s = (with-env (identity $root) { ^$JJ -R $shadow new 'root()' | complete })
   if $s.exit_code != 0 {
     rm -rf $shadow
-    error make { msg: $"could not empty the working copy of ($shadow):\n($s.stderr | str trim)" }
+    error make --unspanned {
+      msg: $"Could not empty the working copy of the jj repository jj-vet keeps at ($shadow)."
+      code: "jj-vet::jj::failed"
+      help: $"jj said: ($s.stderr | str trim)"
+    }
   }
 
   $LAYOUT | save --force --raw $stamp
@@ -79,14 +96,18 @@ export def ensure-shadow [common_dir: string, root: string]: nothing -> string {
 # jj reads the git repository's refs once; commits git has made since are
 # invisible until it is asked again.
 export def import [shadow: string, root: string]: nothing -> nothing {
-  let r = (with-env (identity $root) { ^jj -R $shadow --quiet git import | complete })
+  let r = (with-env (identity $root) { ^$JJ -R $shadow --quiet git import | complete })
   if $r.exit_code != 0 {
-    error make { msg: $"could not read this repository's git refs:\n($r.stderr | str trim)" }
+    error make --unspanned {
+      msg: "Could not read this repository's git refs."
+      code: "jj-vet::jj::failed"
+      help: $"jj said: ($r.stderr | str trim)"
+    }
   }
 }
 
 export def keep-refs [root: string]: nothing -> int {
-  let r = (^git -C $root for-each-ref --format '%(refname)' 'refs/jj/**' | complete)
+  let r = (^$GIT -C $root for-each-ref --format '%(refname)' 'refs/jj/**' | complete)
   if $r.exit_code != 0 { return 0 }
   $r.stdout | lines | where { |l| ($l | str trim) != "" } | length
 }
@@ -98,29 +119,26 @@ export def keep-refs [root: string]: nothing -> int {
 # own objects into the git repository's unreachable ones.
 export def maybe-gc [shadow: string, root: string]: nothing -> nothing {
   if (keep-refs $root) < $KEEP_REF_LIMIT { return }
-  info "tidying the refs jj-ci has left in this repository"
+  info "tidying the refs jj-vet has left in this repository"
   with-env (identity $root) {
-    ^jj -R $shadow --quiet op abandon ..@- | complete | ignore
-    ^jj -R $shadow --quiet util gc | complete | ignore
+    ^$JJ -R $shadow --quiet op abandon ..@- | complete | ignore
+    ^$JJ -R $shadow --quiet util gc | complete | ignore
   }
 }
 
 export def head [root: string]: nothing -> string {
-  let r = (^git -C $root rev-parse HEAD | complete)
+  let r = (^$GIT -C $root rev-parse HEAD | complete)
   if $r.exit_code != 0 { "" } else { $r.stdout | str trim }
 }
 
-# core.hooksPath may be absolute, or relative to the working tree root, which
-# is where git runs a hook from.
+# git resolves core.hooksPath itself, absolute or relative to the working
+# tree, on every platform's idea of an absolute path.
 export def hooks-dir [root: string, git_dir: string]: nothing -> string {
-  let r = (^git -C $root config --get core.hooksPath | complete)
-  let configured = ($r.stdout | str trim)
-  if $r.exit_code != 0 or ($configured | is-empty) {
+  let r = (^$GIT -C $root rev-parse --path-format=absolute --git-path hooks | complete)
+  if $r.exit_code != 0 or ($r.stdout | str trim | is-empty) {
     $git_dir | path join "hooks"
-  } else if ($configured | str starts-with "/") {
-    $configured
   } else {
-    $root | path join $configured
+    $r.stdout | str trim
   }
 }
 
@@ -133,16 +151,18 @@ export def worktree-commit [shadow: string, root: string, git_dir: string]: noth
   let head = (head $root)
   if ($head | is-empty) {
     error make --unspanned {
-      msg: "this git repository has no commits yet, so there is no working tree to describe"
+      msg: "This git repository has no commits yet."
+      code: "jj-vet::repo::empty"
+      help: "--here builds the working tree into a commit on top of HEAD: commit something first."
     }
   }
 
-  let index = ($git_dir | path join "jj-ci" "index")
+  let index = ($git_dir | path join "jj-vet" "index")
   mkdir ($index | path dirname)
   rm -f $index
 
-  let name = (git-config $root "user.name" "jj-ci")
-  let email = (git-config $root "user.email" "jj-ci@localhost")
+  let name = (git-config $root "user.name" "jj-vet")
+  let email = (git-config $root "user.email" "jj-vet@localhost")
   let commit = (with-env {
     GIT_INDEX_FILE: $index
     GIT_AUTHOR_NAME: $name, GIT_AUTHOR_EMAIL: $email
@@ -151,17 +171,17 @@ export def worktree-commit [shadow: string, root: string, git_dir: string]: noth
     plumb $root [read-tree $head] "read HEAD into a scratch index"
     plumb $root [add --all] "stage the working tree into a scratch index"
     let tree = (plumb $root [write-tree] "write a tree for the working tree")
-    plumb $root [commit-tree $tree -p $head -m "jj-ci: the working tree"] "commit the working tree"
+    plumb $root [commit-tree $tree -p $head -m "jj-vet: the working tree"] "commit the working tree"
   })
   rm -f $index
 
   # The branch exists only for the length of that import. Deleting it in either
   # outcome keeps a failed run from leaving a branch in `git branch`; jj holds
   # the commit itself through a ref of its own from here on.
-  ^git -C $root update-ref $WORKTREE_REF $commit | complete | ignore
+  ^$GIT -C $root update-ref $WORKTREE_REF $commit | complete | ignore
   let imported = (try { import $shadow $root; null } catch { |e| $e })
-  ^git -C $root update-ref -d $WORKTREE_REF | complete | ignore
-  if $imported != null { error make --unspanned { msg: $imported.msg } }
+  ^$GIT -C $root update-ref -d $WORKTREE_REF | complete | ignore
+  if $imported != null { error make --unspanned ($imported.details | select -o msg code help) }
 
   $commit
 }
@@ -207,7 +227,7 @@ export def is-zero [sha: string]: nothing -> bool {
 # git calls following it to the commit underneath.
 def peel [root: string, sha: string]: nothing -> string {
   if (is-zero $sha) { return "" }
-  let r = (^git -C $root rev-parse --verify --quiet ($sha + "^{commit}") | complete)
+  let r = (^$GIT -C $root rev-parse --verify --quiet ($sha + "^{commit}") | complete)
   if $r.exit_code != 0 { "" } else { $r.stdout | str trim }
 }
 
@@ -216,9 +236,13 @@ def default-to [fallback: string]: string -> string {
 }
 
 def plumb [root: string, args: list<string>, what: string]: nothing -> string {
-  let r = (^git -C $root ...$args | complete)
+  let r = (^$GIT -C $root ...$args | complete)
   if $r.exit_code != 0 {
-    error make --unspanned { msg: $"could not ($what):\n($r.stderr | str trim)" }
+    error make --unspanned {
+      msg: $"Could not ($what)."
+      code: "jj-vet::git::failed"
+      help: $"git said: ($r.stderr | str trim)"
+    }
   }
   $r.stdout | str trim
 }
@@ -227,13 +251,13 @@ def plumb [root: string, args: list<string>, what: string]: nothing -> string {
 # command, and that warning would surface in the middle of someone's git push.
 def identity [root: string]: nothing -> record {
   {
-    JJ_USER: (git-config $root "user.name" "jj-ci")
-    JJ_EMAIL: (git-config $root "user.email" "jj-ci@localhost")
+    JJ_USER: (git-config $root "user.name" "jj-vet")
+    JJ_EMAIL: (git-config $root "user.email" "jj-vet@localhost")
   }
 }
 
 def git-config [root: string, key: string, fallback: string]: nothing -> string {
-  let r = (^git -C $root config --get $key | complete)
+  let r = (^$GIT -C $root config --get $key | complete)
   let value = ($r.stdout | str trim)
   if $r.exit_code != 0 or ($value | is-empty) { $fallback } else { $value }
 }

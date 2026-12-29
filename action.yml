@@ -1,9 +1,5 @@
-# Not plain 'jj-ci': a Marketplace listing may not take the name of an existing
-# GitHub user, and there is an account called jj-ci. The repository, the binary
-# and `uses: renman-ymd/jj-ci@v1` are unaffected — this string is the listing
-# title and nothing else.
-name: 'Jujutsu CI (jj-ci)'
-description: "Run a repository's .jj-ci.toml checks over the revisions a push or pull request adds."
+name: 'jj-vet'
+description: "Run a repository's jj-vet.toml checks over the revisions a push or pull request adds."
 author: 'renman-ymd'
 
 branding:
@@ -54,6 +50,12 @@ inputs:
   token:
     description: 'Token used to read the jj and nushell release tags, to avoid the unauthenticated API rate limit.'
     default: ${{ github.token }}
+  nix:
+    description: >-
+      Install Nix on a Linux or macOS runner that has none, when the policy
+      names a devShell as its toolchain, so that checks run in it as they do
+      locally. `false` runs them from PATH instead.
+    default: 'true'
 
 outputs:
   revisions:
@@ -86,6 +88,21 @@ runs:
         MERGE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         PUSH_BEFORE: ${{ github.event.before }}
         PUSH_AFTER: ${{ github.sha }}
+
+    - name: Decide whether the policy's devShell needs Nix installed
+      id: toolchain
+      shell: bash
+      run: $GITHUB_ACTION_PATH/action/toolchain.sh
+      env:
+        WORKDIR: ${{ inputs.working-directory }}
+        INPUT_NIX: ${{ inputs.nix }}
+
+    # Pinned to the commit of v32.1.0. It runs upstream Nix's own installer and
+    # adds what a runner needs: flakes enabled, and the job's token for fetches
+    # from GitHub.
+    - name: Install Nix
+      if: steps.toolchain.outputs.install == 'true'
+      uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
 
     - name: Run checks
       shell: bash

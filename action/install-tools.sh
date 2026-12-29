@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Put jj and nushell on PATH for the steps that follow.
 #
-# Release tarballs rather than a package manager or another action: both
-# projects publish static builds for every runner platform, so this needs no
-# toolchain, no cache warm-up and no third party.
+# Release archives rather than a package manager or another action: both
+# projects publish static builds for every runner platform, Windows included,
+# so this needs no toolchain, no cache warm-up and no third party.
 set -euo pipefail
 
 # jj run --ignore-changes and --passthrough, which the runner depends on.
@@ -11,37 +11,83 @@ JJ_MINIMUM=0.44.0
 
 JJ_VERSION=${JJ_VERSION:-latest}
 NU_VERSION=${NU_VERSION:-latest}
-INSTALL_DIR=${INSTALL_DIR:-$RUNNER_TEMP/jj-ci-tools}
+INSTALL_DIR=${INSTALL_DIR:-$RUNNER_TEMP/jj-vet-tools}
+
+# Git Bash on a Windows runner takes C:\ paths in a file name but not in PATH,
+# where the drive's colon reads as a separator, and GITHUB_PATH wants them back.
+if command -v cygpath >/dev/null 2>&1; then
+  INSTALL_DIR=$(cygpath -u "$INSTALL_DIR")
+fi
 
 die() {
   printf '::error::%s\n' "$*" >&2
   exit 1
 }
 
-# Release assets for both projects are named by the Rust target triple.
+native_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
+# Release assets for both projects are named by the Rust target triple. The
+# runner's own variables come first: on an arm64 Windows runner, Git Bash may
+# be an x64 build, and uname would then report the CPU it emulates.
 target_triple() {
   local os arch
-  os=$(uname -s)
-  arch=$(uname -m)
+  os=${RUNNER_OS:-$(uname -s)}
+  arch=${RUNNER_ARCH:-$(uname -m)}
   case "$os" in
     Linux)
       case "$arch" in
-        x86_64 | amd64) printf 'x86_64-unknown-linux-musl' ;;
-        aarch64 | arm64) printf 'aarch64-unknown-linux-musl' ;;
+        X64 | x86_64 | amd64) printf 'x86_64-unknown-linux-musl' ;;
+        ARM64 | aarch64 | arm64) printf 'aarch64-unknown-linux-musl' ;;
         *) die "unsupported CPU on this Linux runner: $arch" ;;
       esac
       ;;
-    Darwin)
+    macOS | Darwin)
       case "$arch" in
-        x86_64) printf 'x86_64-apple-darwin' ;;
-        arm64) printf 'aarch64-apple-darwin' ;;
+        X64 | x86_64) printf 'x86_64-apple-darwin' ;;
+        ARM64 | arm64) printf 'aarch64-apple-darwin' ;;
         *) die "unsupported CPU on this macOS runner: $arch" ;;
       esac
       ;;
+    Windows | MINGW* | MSYS* | CYGWIN*)
+      case "$arch" in
+        X64 | x86_64 | amd64) printf 'x86_64-pc-windows-msvc' ;;
+        ARM64 | aarch64 | arm64) printf 'aarch64-pc-windows-msvc' ;;
+        *) die "unsupported CPU on this Windows runner: $arch" ;;
+      esac
+      ;;
     *)
-      die "jj-ci runs on Linux and macOS runners; this one reports '$os'. bin/jj-ci is a symlink and the checks are nushell, neither of which survives a Windows runner intact."
+      die "no jj and nushell builds for this runner: $os $arch"
       ;;
   esac
+}
+
+# Windows releases are zips of an .exe, every other one a tarball.
+archive_ext() {
+  case "$1" in *windows*) printf 'zip' ;; *) printf 'tar.gz' ;; esac
+}
+
+exe_suffix() {
+  case "$1" in *windows*) printf '.exe' ;; *) printf '' ;; esac
+}
+
+# The binary is found by name, wherever in the archive it sits: nushell's
+# unpacks into a directory of its own, jj's does not.
+unpack_binary() {
+  local archive=$1 name=$2 dest=$3 dir found
+  dir=$(dirname "$archive")/unpacked
+  mkdir -p "$dir"
+  case "$archive" in
+    *.zip)
+      powershell -NoProfile -NonInteractive -Command \
+        "Expand-Archive -LiteralPath '$(native_path "$archive")' -DestinationPath '$(native_path "$dir")' -Force"
+      ;;
+    *) tar -xzf "$archive" -C "$dir" ;;
+  esac
+  found=$(find "$dir" -type f -name "$name" | head -n 1)
+  [ -n "$found" ] || die "no $name in $archive"
+  install -m 0755 "$found" "$dest"
 }
 
 fetch() {
@@ -80,23 +126,24 @@ resolve_version() {
 }
 
 install_jj() {
-  local version=$1 triple=$2 tmp
+  local version=$1 triple=$2 tmp ext exe
+  ext=$(archive_ext "$triple")
+  exe=$(exe_suffix "$triple")
   tmp=$(mktemp -d)
-  fetch "https://github.com/jj-vcs/jj/releases/download/v${version}/jj-v${version}-${triple}.tar.gz" \
-    "$tmp/jj.tar.gz" || die "no jj $version build for $triple"
-  tar -xzf "$tmp/jj.tar.gz" -C "$tmp"
-  install -m 0755 "$tmp/jj" "$INSTALL_DIR/jj"
+  fetch "https://github.com/jj-vcs/jj/releases/download/v${version}/jj-v${version}-${triple}.${ext}" \
+    "$tmp/jj.${ext}" || die "no jj $version build for $triple"
+  unpack_binary "$tmp/jj.${ext}" "jj${exe}" "$INSTALL_DIR/jj${exe}"
   rm -rf "$tmp"
 }
 
 install_nu() {
-  local version=$1 triple=$2 tmp
+  local version=$1 triple=$2 tmp ext exe
+  ext=$(archive_ext "$triple")
+  exe=$(exe_suffix "$triple")
   tmp=$(mktemp -d)
-  fetch "https://github.com/nushell/nushell/releases/download/${version}/nu-${version}-${triple}.tar.gz" \
-    "$tmp/nu.tar.gz" || die "no nushell $version build for $triple"
-  tar -xzf "$tmp/nu.tar.gz" -C "$tmp"
-  # The nushell tarball unpacks into one directory named after the target.
-  install -m 0755 "$tmp"/nu-*/nu "$INSTALL_DIR/nu"
+  fetch "https://github.com/nushell/nushell/releases/download/${version}/nu-${version}-${triple}.${ext}" \
+    "$tmp/nu.${ext}" || die "no nushell $version build for $triple"
+  unpack_binary "$tmp/nu.${ext}" "nu${exe}" "$INSTALL_DIR/nu${exe}"
   rm -rf "$tmp"
 }
 
@@ -125,13 +172,14 @@ main() {
     install_nu "$nu_version" "$triple"
   fi
 
-  printf '%s\n' "$INSTALL_DIR" >>"$GITHUB_PATH"
+  native_path "$INSTALL_DIR" >>"$GITHUB_PATH"
+  printf '\n' >>"$GITHUB_PATH"
   export PATH="$INSTALL_DIR:$PATH"
 
   local have
   have=$(jj --version | awk '{ print $2 }')
   if older_than "$have" "$JJ_MINIMUM"; then
-    die "jj $have is older than the $JJ_MINIMUM jj-ci needs (jj run --ignore-changes, --passthrough)"
+    die "jj $have is older than the $JJ_MINIMUM jj-vet needs (jj run --ignore-changes, --passthrough)"
   fi
 
   printf 'jj  %s\n' "$have"

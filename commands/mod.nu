@@ -1,5 +1,6 @@
-export use ci.nu
+export use vet.nu
 export use checks.nu
+export use policy.nu
 export use push.nu
 export use hook.nu
 export use init.nu

@@ -1,0 +1,91 @@
+# A Cargo workspace of several crates, plus example programs under demos/
+# that are not workspace members.
+#
+# These checks lived in three places. Git hooks in .githooks/ ran nightly
+# rustfmt, `cargo check` and clippy at commit time, and checked the message
+# format; every contributor had to point core.hooksPath at them by hand. A
+# pull-request workflow ran clippy, rustfmt and a build again, only for the
+# crates the pull request changed, and built each demo. A second workflow ran
+# the tests under cargo-tarpaulin and uploaded the coverage.
+#
+# Here the hooks become the "push" stage, and the pull-request checks become
+# the "ci" stage. The coverage upload stays in the workflow: it needs a token,
+# and it does not describe a commit. The workflow runs the "coverage" stage
+# and then uploads the file it leaves behind.
+
+[jj-vet]
+version = 1
+
+[filesets]
+RUST = 'root-glob:"**/*.rs" ~ root-glob:"**/target/**"'
+MANIFESTS = 'root-glob:"**/Cargo.toml" | root-file:"Cargo.lock"'
+DEMOS = 'root-glob:"demos/**"'
+
+# The isolated copy holds tracked files only. This fills Cargo's registry
+# cache before anything compiles, and runs again only when Cargo.lock changes.
+[bootstrap]
+command = ["cargo", "fetch", "--locked"]
+fingerprint = ["Cargo.lock"]
+
+# rustfmt.toml uses unstable options, so formatting needs a nightly rustfmt.
+# `+nightly` is rustup's toolchain selector.
+[format.rustfmt]
+command = ["rustfmt", "+nightly", "--emit", "stdout", "--edition", "2024"]
+patterns = ["RUST"]
+
+# <scope>: <subject>, at most 72 characters. A subject ending in "(#42)" was
+# written by GitHub's squash merge and may run longer.
+[checks.message]
+command = '''
+let subject = ($in | default "" | lines | get -o 0 | default "")
+let squashed = ($subject =~ ' \(#[0-9]+\)$')
+if not ($subject =~ '^[a-z0-9_/-]+: \S') {
+  error make --unspanned { msg: $"expected <scope>: <subject>, got: ($subject)" }
+}
+if not $squashed and ($subject | str length) > 72 {
+  error make --unspanned { msg: $"subject over 72 characters: ($subject)" }
+}
+'''
+input = "description"
+stages = ["push", "ci"]
+
+[checks.fmt]
+command = ["cargo", "+nightly", "fmt", "--all", "--", "--check"]
+paths = ["RUST"]
+pass-files = false
+requires = ["cargo", "rustup"]
+stages = ["push", "ci"]
+
+[checks.clippy]
+command = ["cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]
+paths = ["RUST", "MANIFESTS"]
+pass-files = false
+requires = ["cargo"]
+stages = ["push", "ci"]
+
+# The demos are separate packages, each with its own manifest.
+[checks.demos]
+command = "for manifest in (glob demos/*/Cargo.toml) { ^cargo build --manifest-path $manifest }"
+paths = ["RUST", "MANIFESTS", "DEMOS"]
+requires = ["cargo"]
+stages = ["ci"]
+
+[checks.test]
+command = ["cargo", "test", "--workspace", "--all-features"]
+paths = ["RUST", "MANIFESTS"]
+pass-files = false
+requires = ["cargo"]
+stages = ["ci"]
+
+# Runs in the real checkout (`workspace`) so the upload step that follows in
+# the workflow finds coverage/lcov.info. Never cached: a cached pass would
+# skip the run and leave no file to upload.
+[checks.coverage]
+command = [
+  "cargo", "tarpaulin", "--workspace", "--follow-exec", "--ignore-tests",
+  "--out", "Lcov", "--output-dir", "coverage",
+]
+requires = ["cargo-tarpaulin"]
+workspace = true
+cache = false
+stages = ["coverage"]

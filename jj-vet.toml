@@ -1,0 +1,154 @@
+# jj-vet's policy for itself.
+#
+# A checks tool with no checks of its own would be a poor advertisement, and
+# these are not decorative: every error that cost a round trip while this was
+# being written was a parse error in a nushell file, which is exactly what
+# `parse` and `load` catch.
+#
+# Every check but shellcheck is Nushell code or a .nu script, run by the nu
+# that runs jj-vet: none of them needs nu on PATH, and none needs sh or awk,
+# which a Windows machine does not have.
+#
+# There is no [format.*] section: nushell has no settled formatter to point
+# `jj fix` at. When one arrives, it goes here and `jj fix` picks it up.
+
+[jj-vet]
+version = 1
+# shellcheck and Hugo, from the flake's devShell where Nix is; from PATH where
+# it is not.
+toolchain = ".#ci"
+
+[filesets]
+NU = 'root-glob:"**/*.nu"'
+TOML = 'root-glob:"**/*.toml"'
+YAML = 'root-glob:"**/*.{yml,yaml}"'
+SHELL = 'root-glob:"action/*.sh"'
+EXAMPLES = 'root-glob:"examples/**" | root-file:"scripts/check-examples.nu"'
+SITE = 'root-glob:"docs/**" | root-glob:"site/**" | root-glob:"examples/**" | root-file:"hugo.yaml" | root-file:"nix/hugo-themes.nix" | root-file:"scripts/check-site.nu"'
+
+# Conventional Commits, one line, at most 100 characters. Written inline
+# because it fits; anything longer belongs in scripts/, as a .nu script.
+#
+# An empty description has no first line, and `get -o 0` makes that an empty
+# subject, which the pattern then refuses: a message check must not pass
+# precisely when there is no message.
+[checks.message]
+command = '''
+let subject = ($in | default "" | lines | get -o 0 | default "")
+let pattern = '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: .'
+if ($subject | str length) > 100 or not ($subject =~ $pattern) {
+  error make --unspanned { msg: $"not a conventional commit subject of at most 100 characters: ($subject)" }
+}
+'''
+input = "description"
+# Not in "ci": a description belongs to one commit, so this is the one check
+# here that has to see a range, and a range is the one thing a depth-1 CI job
+# does not have. It gets its own stage, and its own job.
+stages = ["push", "commits"]
+
+# Every .nu file parses on its own — including one that nothing imports yet,
+# which `load` below would not notice.
+[checks.parse]
+# A loop, not `each`: given pipeline input, nu-check parses that input rather
+# than the file it is named.
+command = "for f in (glob '**/*.nu' --exclude ['**/.jj/**']) { nu-check --as-module --debug $f }"
+paths = ["NU"]
+# "each" is a bisectability claim, not a cost: it says every published commit
+# parses on its own. Over the one revision a depth-1 CI job checks it runs
+# exactly once, so the scope is free there and only bites on a wide range —
+# which is the local gate, where the stack is a handful of commits.
+scope = "each"
+stages = ["push", "ci"]
+
+# The real entry point: proves the whole module graph loads together, rather
+# than file by file, the way a hook, an alias and the action all start it.
+[checks.load]
+command = ["mod.nu"]
+paths = ["NU"]
+pass-files = false
+scope = "each"
+stages = ["push", "ci"]
+
+# The example configs are hand-edited and are the first thing anyone copies.
+[checks.toml]
+command = "glob '**/*.toml' --exclude ['**/.jj/**'] | each { |f| open --raw $f | from toml } | ignore"
+paths = ["TOML"]
+stages = ["push", "ci"]
+
+# The GitHub action's steps are shell, and a workflow is the one place where a
+# quoting mistake cannot be caught by running it locally.
+#
+# No --shell: the scripts carry a bash shebang and shellcheck reads it. Forcing
+# sh would report every array and every `local` as an error.
+#
+# Wherever Nix is, shellcheck comes from the devShell named above. Elsewhere it
+# is skipped, with a reason, on a machine without it, which is the point of
+# `requires`; `jj vet --strict`, which the action runs, turns that skip into a
+# failure.
+[checks.shellcheck]
+command = ["shellcheck"]
+paths = ["SHELL"]
+requires = ["shellcheck"]
+stages = ["push", "ci"]
+
+# action.yml is the published interface of the marketplace action, and a typo in
+# it is only discovered by a runner refusing the workflow.
+[checks.yaml]
+command = "glob '**/*.{yml,yaml}' --exclude ['**/.jj/**'] | each { |f| open --raw $f | from yaml } | ignore"
+paths = ["YAML"]
+stages = ["push", "ci"]
+
+# The README points into docs/, and the pages point at each other. A rotted
+# link is only ever found by a reader, and by then it has been wrong for weeks.
+#
+# No `paths`: a link breaks when the file it points *at* moves or is deleted,
+# which is not a change to any .md. The check costs milliseconds, so it runs on
+# everything rather than guessing at what could have broken it.
+[checks.docs]
+command = ["scripts/check-links.nu"]
+stages = ["push", "ci"]
+
+# The published site: the same pages, built by Hugo with the Hextra theme. It
+# catches what check-links cannot, a link that works on GitHub and not on the
+# site. Hugo comes from the devShell, and Hextra only from there, through
+# HUGO_THEMESDIR, so a Hugo on PATH alone is not enough. Only "ci": the build
+# downloads Hextra's search library, which a push should not wait on, and the
+# flake export leaves it out for the same reason.
+[checks.site]
+command = ["scripts/check-site.nu"]
+paths = ["SITE"]
+pass-files = false
+requires = ["hugo"]
+skip-if = 'if ($env.HUGO_THEMESDIR? | is-not-empty) { exit 1 }'
+skip-reason = "no HUGO_THEMESDIR: Hextra comes from the ci devShell"
+stages = ["ci"]
+
+# Every example loads through jj-vet's own reader. A TOML parser alone, which
+# is all the `toml` check above is, accepts a policy jj-vet refuses.
+[checks.examples]
+command = ["scripts/check-examples.nu"]
+paths = ["EXAMPLES", "NU"]
+pass-files = false
+stages = ["push", "ci"]
+
+# The regression suite: a throwaway repository per case under a temp
+# directory, driven through the real entry point. Every other check here reads
+# the source; this is the only one that runs the tool, and the git backend —
+# two git hooks and a jj repository hidden inside .git — has nothing else that
+# would notice it breaking.
+#
+# Only "ci". It builds a repository per case and runs jj in each, which is
+# seconds rather than the milliseconds everything else here costs, and the
+# push stage is the gate someone waits on.
+#
+# No `paths`, for the same reason as the links check above and one of its own:
+# this is the check the version matrix in .github/workflows/ci.yml runs on its
+# own, and a `paths` skip there would be a matrix that quietly ran nothing.
+#
+# `requires` names git. jj reaches a git store through a library, so a machine
+# can have jj and no git binary at all; there the suite should say it cannot
+# run rather than fail.
+[checks.tests]
+command = ["tests/run.nu"]
+requires = ["jj", "git"]
+stages = ["ci"]

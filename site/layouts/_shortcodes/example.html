@@ -1,0 +1,14 @@
+{{- /*
+  {{< example "rust-workspace" >}} shows examples/rust-workspace.jj-vet.toml,
+  read at build time so that the page and the file cannot drift apart.
+*/ -}}
+{{- $name := .Get 0 -}}
+{{- $file := printf "examples/%s.jj-vet.toml" $name -}}
+{{- with resources.Get $file -}}
+  <div class="hextra-code-block hx:relative hx:mt-6 hx:first:mt-0 hx:group/code">
+    {{- partial "components/codeblock" (dict "filename" (printf "%s.jj-vet.toml" $name) "lang" "toml" "content" .Content "options" (dict)) -}}
+    {{- partialCached "components/codeblock-copy-button" (dict "filename" $file) $file -}}
+  </div>
+{{- else -}}
+  {{- errorf "example %q: no %s (%s)" $name $file $.Position -}}
+{{- end -}}

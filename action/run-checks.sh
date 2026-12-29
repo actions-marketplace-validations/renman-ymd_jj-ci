@@ -8,7 +8,7 @@ cd "${WORKDIR:-.}"
 
 # --vcs git: actions/checkout always leaves a git checkout, and saying so keeps
 # the run from depending on what a repository happens to contain.
-args=(ci --vcs git --stage "${STAGE:-push}" --revisions "$REVISIONS" --jobs "${JOBS:-1}")
+args=(vet --vcs git --stage "${STAGE:-push}" --revisions "$REVISIONS" --jobs "${JOBS:-1}")
 
 [ "${STRICT:-true}" != true ] || args+=(--strict)
 [ "${VERBOSE:-false}" != true ] || args+=(--verbose)
@@ -17,4 +17,4 @@ args=(ci --vcs git --stage "${STAGE:-push}" --revisions "$REVISIONS" --jobs "${J
 
 # Through nu rather than the shebang: an exec bit is one more thing that has to
 # survive being fetched, and nushell is on PATH by the time this runs.
-exec nu "$JJ_CI_ENTRY" "${args[@]}"
+exec nu "$JJ_VET_ENTRY" "${args[@]}"

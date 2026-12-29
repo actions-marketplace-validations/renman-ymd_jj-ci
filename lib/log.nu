@@ -37,6 +37,14 @@ export def summary [results: list<record>]: nothing -> int {
   }
 }
 
+export def fmt-duration [seconds: float]: nothing -> string {
+  if $seconds < 10 {
+    $"($seconds | math round --precision 1)s"
+  } else {
+    $"($seconds | math round)s"
+  }
+}
+
 export def plural [n: int, word: string]: nothing -> string {
   if $n == 1 { $"($n) ($word)" } else { $"($n) ($word)s" }
 }

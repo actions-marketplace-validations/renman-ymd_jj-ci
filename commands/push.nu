@@ -3,9 +3,11 @@ const LIB = path self "../lib"
 use $"($LIB)/log.nu" *
 use $"($LIB)/jj.nu"
 use $"($LIB)/vcs.nu"
-use $"($LIB)/config.nu"
+use $"($LIB)/policy.nu"
 use $"($LIB)/render.nu"
 use $"($LIB)/runner.nu"
+use $"($LIB)/legacy.nu"
+use $"($LIB)/tools.nu" [JJ]
 
 const OWN_FLAGS = [--no-verify --no-tug --fix --no-cache --verbose]
 const OWN_VALUE_FLAGS = [--stage --only --jobs]
@@ -14,12 +16,14 @@ export def invoke [self_cmd: list<string>, rest: list<string>]: nothing -> int {
   let args = (split-args $rest)
   let repo = (vcs detect "")
 
-  # git publishes through its own command, and gates it with the hook jj-ci
+  # git publishes through its own command, and gates it with the hook jj-vet
   # installs; there is no `jj git push` here to wrap.
   if $repo.backend == "git" {
-    err "this is a git repository — push with `git push`, which the pre-push hook gates"
-    info "run `jj-ci install` if that hook is not in place yet"
-    return 1
+    error make --unspanned {
+      msg: "This is a git repository, which jj push does not publish."
+      code: "jj-vet::repo::unsupported"
+      help: "Push with `git push`, which the pre-push hook gates. Run `jj-vet install` if the hook is not in place yet."
+    }
   }
 
   cd $repo.root
@@ -32,8 +36,10 @@ export def invoke [self_cmd: list<string>, rest: list<string>]: nothing -> int {
 
   if not $args.own.no_tug { jj tug }
 
-  let file = (config find $repo.root)
+  let file = (policy find $repo.root)
   if $file == null {
+    let hint = (legacy policy-hint $repo.root)
+    if ($hint | is-not-empty) { warn $"nothing checked: no jj-vet.toml($hint)" }
     return (push-now $args.passthru)
   }
 
@@ -42,7 +48,7 @@ export def invoke [self_cmd: list<string>, rest: list<string>]: nothing -> int {
     return (push-now $args.passthru)
   }
 
-  let cfg = (config load $repo.root)
+  let cfg = (policy load $repo.root)
   render ensure $cfg
 
   # Before the dry run: rewriting moves the bookmarks. The revset is jj fix's
@@ -100,12 +106,12 @@ export def invoke [self_cmd: list<string>, rest: list<string>]: nothing -> int {
 }
 
 def push-now [args: list<string>]: nothing -> int {
-  let r = (^jj git push ...$args | complete)
+  let r = (^$JJ git push ...$args | complete)
   print (($r.stdout + $r.stderr) | str trim)
   $r.exit_code
 }
 
-# jj-ci's own flags are pulled out; everything else is `jj git push`'s.
+# jj-vet's own flags are pulled out; everything else is `jj git push`'s.
 def split-args [rest: list<string>]: nothing -> record {
   mut own = {
     no_verify: false, no_tug: false, fix: false, no_cache: false,

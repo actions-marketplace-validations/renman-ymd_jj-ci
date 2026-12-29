@@ -1,0 +1,40 @@
+# A command-line linter packaged as a Nix flake, with a smoke test: one input
+# it must accept and one it must reject.
+#
+# The workflow built the package on an Ubuntu and a macOS runner, then ran the
+# result on smoke/good.c, which had to pass, and on smoke/bad.c, which had to
+# fail. A second workflow ran `nix flake check`. The two operating systems stay
+# a matrix in the workflow: a policy says what to check, and the workflow says
+# on which runners.
+#
+# A check that must fail is ordinary Nushell: run the command, keep its exit
+# code with `complete`, and raise an error when it is zero.
+
+[jj-vet]
+version = 1
+
+[filesets]
+NIX = 'root-glob:"**/*.nix" | root-file:"flake.lock"'
+SMOKE = 'root-glob:"smoke/**"'
+
+[checks.flake]
+command = ["nix", "flake", "check", "--print-build-logs"]
+paths = ["NIX"]
+pass-files = false
+requires = ["nix"]
+stages = ["push", "ci"]
+
+# `nix build` leaves ./result in the copy the check runs in, and the next
+# lines use it there.
+[checks.smoke]
+command = '''
+^nix build --print-build-logs
+^./result/bin/lint smoke/good.c
+let bad = (do { ^./result/bin/lint smoke/bad.c } | complete)
+if $bad.exit_code == 0 {
+  error make --unspanned { msg: "smoke/bad.c passed, and it must not" }
+}
+'''
+paths = ["NIX", "SMOKE"]
+requires = ["nix"]
+stages = ["push", "ci"]

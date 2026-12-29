@@ -1,0 +1,77 @@
+# A Zig project: a graphical client that links X11 and OpenGL, a server, and
+# an mdBook site under docs/.
+#
+# The workflow had a Linux job and a Windows job. The Linux job installed the
+# X11 and GL headers with apt-get, then ran the checks. The Windows job could
+# not use the policy, so it repeated `zig build` and `zig build test` by hand,
+# and every change to those commands had to be made twice. jj-vet runs natively
+# on Windows, so with this policy both jobs run the same action, the Windows
+# one with `only: build,test`: the action runs with --strict, where a check
+# skipped by `requires` or `skip-if` fails, so choosing the checks per runner
+# belongs in the workflow.
+#
+# The headers come from the flake's default devShell, which also provides Zig
+# and mdBook. Where Nix is installed (a Linux or macOS runner, or a laptop),
+# every check runs in it. On Windows, checks run from PATH: the workflow sets
+# up Zig there, and the Windows build needs no X11.
+#
+# Not here, on purpose: the release job, which tags and uploads binaries; the
+# Pages deployment of the built book; and a benchmark that needs root. None of
+# them judges a commit.
+
+[jj-vet]
+version = 1
+toolchain = ".#default"
+
+[filesets]
+ZIG = 'root-glob:"**/*.zig" | root-glob:"**/*.zig.zon"'
+BOOK = 'root-glob:"docs/**" | root-file:"book.toml"'
+
+[format.zig]
+command = ["zig", "fmt", "--stdin"]
+patterns = ["ZIG"]
+
+[checks.fmt]
+command = ["zig", "fmt", "--check"]
+paths = ["ZIG"]
+requires = ["zig"]
+stages = ["push", "ci"]
+
+# A Debug build of every program.
+[checks.build]
+command = ["zig", "build"]
+paths = ["ZIG"]
+pass-files = false
+requires = ["zig"]
+stages = ["push", "ci"]
+
+[checks.test]
+command = ["zig", "build", "test", "--summary", "all"]
+paths = ["ZIG"]
+pass-files = false
+requires = ["zig"]
+stages = ["push", "ci"]
+
+# The Windows executables, cross-built on the Linux runner and kept by the
+# workflow as an artifact. `workspace` runs it in the real checkout, where the
+# upload step finds zig-out/; `cache = false` because a cached pass would leave
+# nothing to upload.
+[checks.windows-binaries]
+command = [
+  "zig", "build",
+  "-Dtarget=x86_64-windows-gnu",
+  "-Doptimize=ReleaseSafe",
+  "--prefix", "zig-out/x86_64-windows",
+]
+requires = ["zig"]
+workspace = true
+cache = false
+stages = ["ci"]
+
+# The book builds without warnings. Deploying it stays in the workflow.
+[checks.book]
+command = ["mdbook", "build"]
+paths = ["BOOK"]
+pass-files = false
+requires = ["mdbook"]
+stages = ["push", "ci"]
